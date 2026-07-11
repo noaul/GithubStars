@@ -10,6 +10,7 @@ interface Config {
   nodeEnv: string;
 }
 
+/** Resolve the data directory path, creating it if it doesn't exist. */
 function resolveDataDir(): string {
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
@@ -18,15 +19,53 @@ function resolveDataDir(): string {
   return dataDir;
 }
 
+/**
+ * Normalize an encryption key to a 64-char hex string (32 bytes) suitable for AES-256.
+ *
+ * Backward compatibility:
+ * - Valid 64-char hex string → returned as-is (no change for existing users)
+ * - Short hex (e.g. 32 chars from `openssl rand -hex 16`) → SHA-256 derived
+ * - Non-hex input (base64, plain text, too-long hex) → SHA-256 derived
+ */
+export function normalizeEncryptionKey(key: string): string {
+  const trimmed = key.trim();
+
+  // Already a valid 32-byte hex key — pass through unchanged
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Hex string but wrong length — derive via SHA-256 for deterministic 32-byte result
+  if (/^[0-9a-fA-F]+$/.test(trimmed)) {
+    console.warn(`[config] ENCRYPTION_KEY is ${trimmed.length} hex chars (expected 64). Deriving 32-byte key via SHA-256. Previously encrypted data may need re-encryption.`);
+    return crypto.createHash('sha256').update(trimmed, 'utf8').digest('hex');
+  }
+
+  // Non-hex input (base64, plain text, etc.) — derive via SHA-256
+  console.warn('[config] ENCRYPTION_KEY is not a valid hex string. Deriving 32-byte key via SHA-256.');
+  return crypto.createHash('sha256').update(trimmed, 'utf8').digest('hex');
+}
+
+/**
+ * Resolve the AES-256 encryption key from env var, key file, or auto-generation.
+ * All non-standard formats are normalized to a 64-char hex string (32 bytes).
+ */
 function resolveEncryptionKey(dataDir: string): string {
   const envKey = process.env.ENCRYPTION_KEY;
   if (envKey) {
-    return envKey;
+    return normalizeEncryptionKey(envKey);
   }
 
   const keyFilePath = path.join(dataDir, '.encryption-key');
   if (fs.existsSync(keyFilePath)) {
-    return fs.readFileSync(keyFilePath, 'utf-8').trim();
+    const fileKey = fs.readFileSync(keyFilePath, 'utf-8').trim();
+    const normalized = normalizeEncryptionKey(fileKey);
+    // Persist normalized key so future startups (even without normalization) use the correct format
+    if (normalized !== fileKey) {
+      fs.writeFileSync(keyFilePath, normalized, { mode: 0o600 });
+      console.log('[config] Normalized encryption key written back to data/.encryption-key');
+    }
+    return normalized;
   }
 
   const newKey = crypto.randomBytes(32).toString('hex');
@@ -39,7 +78,6 @@ function resolveApiSecret(dataDir: string): string | null {
   const envSecret = process.env.API_SECRET;
   if (envSecret) return envSecret;
 
-  // Don't auto-generate in test environment
   if (process.env.NODE_ENV === 'test') return null;
 
   const secretFilePath = path.join(dataDir, '.api-secret');
@@ -54,6 +92,7 @@ function resolveApiSecret(dataDir: string): string | null {
   return newSecret;
 }
 
+/** Load all server configuration from environment variables and defaults. */
 function loadConfig(): Config {
   const dataDir = resolveDataDir();
 

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Github, Key, ArrowRight, AlertCircle, Moon, Sun } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { GitHubApiService } from '../services/githubApi';
+import { backend } from '../services/backendAdapter';
 import { safeReadText } from '../utils/clipboardUtils';
 
 export const LoginScreen: React.FC = () => {
@@ -27,7 +28,18 @@ export const LoginScreen: React.FC = () => {
       // If successful, save the token and user info
       setGitHubToken(token);
       setUser(user);
-      
+
+      if (backend.isAvailable) {
+        try {
+          await backend.syncSettings({ github_token: token });
+        } catch (backendError) {
+          console.warn('Failed to save GitHub token to backend:', backendError);
+          setError(language === 'zh'
+            ? '已登录，但 GitHub Token 未能保存到后端，README 等后端代理功能可能不可用。'
+            : 'Signed in, but failed to save GitHub token to backend. README and other backend proxy features may be unavailable.');
+        }
+      }
+
       console.log('Successfully authenticated user:', user);
     } catch (error) {
       console.error('Authentication failed:', error);
@@ -194,7 +206,7 @@ export const LoginScreen: React.FC = () => {
             <ol className="text-xs text-gray-700 dark:text-text-tertiary space-y-1">
               <li>1. {t('访问GitHub Settings → Developer settings → Personal access tokens', 'Go to GitHub Settings → Developer settings → Personal access tokens')}</li>
               <li>2. {t('点击"Generate new token (classic)"', 'Click "Generate new token (classic)"')}</li>
-              <li>3. {t('选择权限范围：', 'Select scopes:')} <strong>repo</strong> {t('和', 'and')} <strong>user</strong></li>
+              <li>3. {t('选择权限范围：', 'Select scopes:')} <strong>repo</strong>、<strong>user</strong> {t('和', 'and')} <strong>gist</strong></li>
               <li>4. {t('复制生成的token并粘贴到上方', 'Copy the generated token and paste it above')}</li>
             </ol>
             <div className="mt-3">

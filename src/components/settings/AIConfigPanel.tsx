@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { Bot, Plus, Edit3, Trash2, Save, X, TestTube, RefreshCw, MessageSquare, Eye, EyeOff, AlertCircle } from 'lucide-react';
-import { AIConfig, AIApiType, AIReasoningEffort } from '../../types';
+import { AIConfig, AIApiType, AIReasoningEffort, MiMoPlan } from '../../types';
 import { useAppStore } from '../../store/useAppStore';
 import { AIService } from '../../services/aiService';
 import { backend } from '../../services/backendAdapter';
@@ -22,6 +22,12 @@ type AIFormState = {
   useCustomPrompt: boolean;
   concurrency: number;
   reasoningEffort: '' | AIReasoningEffort;
+  mimoPlan: MiMoPlan;
+};
+
+const MIMO_PLAN_ENDPOINTS: Record<MiMoPlan, string> = {
+  api: 'https://api.xiaomimimo.com/v1',
+  'token-plan': 'https://token-plan-cn.xiaomimimo.com/v1',
 };
 
 const DEFAULT_API_ENDPOINTS: Record<AIApiType, string> = {
@@ -29,8 +35,43 @@ const DEFAULT_API_ENDPOINTS: Record<AIApiType, string> = {
   'openai-responses': 'https://api.openai.com/v1',
   claude: 'https://api.anthropic.com/v1',
   gemini: 'https://generativelanguage.googleapis.com/v1beta',
+  deepseek: 'https://api.deepseek.com',
+  mimo: MIMO_PLAN_ENDPOINTS.api,
   'openai-compatible': '',
 };
+
+function getEndpointPlaceholder(apiType: AIApiType, mimoPlan: MiMoPlan): string {
+  switch (apiType) {
+    case 'openai':
+    case 'openai-responses':
+      return 'https://api.openai.com/v1';
+    case 'claude':
+      return 'https://api.anthropic.com/v1';
+    case 'deepseek':
+      return 'https://api.deepseek.com';
+    case 'mimo':
+      return MIMO_PLAN_ENDPOINTS[mimoPlan];
+    case 'openai-compatible':
+      return 'https://integrate.api.nvidia.com/v1/chat/completions';
+    default:
+      return 'https://generativelanguage.googleapis.com/v1beta';
+  }
+}
+
+function getEndpointHelpText(apiType: AIApiType, t: (zh: string, en: string) => string): string {
+  switch (apiType) {
+    case 'openai-compatible':
+      return t('填写完整的API调用地址，包含完整路径', 'Enter the full API endpoint URL including the complete path');
+    case 'gemini':
+      return t('只填到 v1beta 即可，路径会自动生成', 'Only include the version prefix v1beta, the path will be generated automatically');
+    case 'deepseek':
+      return t('填写到域名即可（如 https://api.deepseek.com），路径会自动生成', 'Only include the domain (e.g. https://api.deepseek.com), the path will be generated automatically');
+    case 'mimo':
+      return t('填写到 /v1 即可（如 https://api.xiaomimimo.com/v1），路径会自动生成', 'Only include up to /v1 (e.g. https://api.xiaomimimo.com/v1), the path will be generated automatically');
+    default:
+      return t('只填到版本号即可（如 .../v1 或 .../v1beta），不要包含 /chat/completions、/responses、/messages', 'Only include the version prefix (e.g. .../v1 or .../v1beta). Do not include /chat/completions, /responses, or /messages.');
+  }
+}
 
 export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
   const {
@@ -80,6 +121,7 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
     useCustomPrompt: false,
     concurrency: 1,
     reasoningEffort: '',
+    mimoPlan: 'api',
   });
 
   // Auto-fill baseUrl when API type changes
@@ -100,6 +142,18 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
     }
   }, [form.apiType, form.baseUrl]);
 
+  // Auto-fill baseUrl when MiMo plan changes
+  const prevMimoPlanRef = useRef<MiMoPlan>('api');
+  useEffect(() => {
+    if (form.apiType === 'mimo' && form.mimoPlan !== prevMimoPlanRef.current) {
+      const prevEndpoint = MIMO_PLAN_ENDPOINTS[prevMimoPlanRef.current];
+      if (form.baseUrl === '' || form.baseUrl === prevEndpoint) {
+        setForm(prev => ({ ...prev, baseUrl: MIMO_PLAN_ENDPOINTS[form.mimoPlan] }));
+      }
+      prevMimoPlanRef.current = form.mimoPlan;
+    }
+  }, [form.apiType, form.baseUrl, form.mimoPlan]);
+
   const resetForm = () => {
     setForm({
       name: '',
@@ -111,12 +165,14 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
       useCustomPrompt: false,
       concurrency: 1,
       reasoningEffort: '',
+      mimoPlan: 'api',
     });
     setShowForm(false);
     setEditingId(null);
     setShowCustomPrompt(false);
     setShowDefaultPrompt(false);
     prevApiTypeRef.current = 'openai';
+    prevMimoPlanRef.current = 'api';
   };
 
   const handleSave = async () => {
@@ -139,6 +195,7 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
           useCustomPrompt: form.useCustomPrompt,
           concurrency: form.concurrency,
           reasoningEffort: form.reasoningEffort || undefined,
+          mimoPlan: form.apiType === 'mimo' ? form.mimoPlan : undefined,
           isActive: existingConfig.isActive,
         };
         updateAIConfig(editingId, updates);
@@ -159,6 +216,7 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
         useCustomPrompt: form.useCustomPrompt,
         concurrency: form.concurrency,
         reasoningEffort: form.reasoningEffort || undefined,
+        mimoPlan: form.apiType === 'mimo' ? form.mimoPlan : undefined,
       };
       addAIConfig(config);
       nextConfigs = [...aiConfigs, config];
@@ -179,6 +237,7 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
   const handleEdit = (config: AIConfig) => {
     // Sync ref to prevent auto-fill effect from overwriting loaded config
     prevApiTypeRef.current = config.apiType || 'openai';
+    prevMimoPlanRef.current = config.mimoPlan || 'api';
     setForm({
       name: config.name,
       apiType: config.apiType || 'openai',
@@ -189,6 +248,7 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
       useCustomPrompt: config.useCustomPrompt || false,
       concurrency: config.concurrency || 1,
       reasoningEffort: config.reasoningEffort || '',
+      mimoPlan: config.mimoPlan || 'api',
     });
     setEditingId(config.id);
     setShowForm(true);
@@ -254,45 +314,49 @@ export const AIConfigPanel: React.FC<AIConfigPanelProps> = ({ t }) => {
 
   const defaultPrompt = useMemo(() => {
     if (language === 'zh') {
-      return `请分析这个GitHub仓库并提供：
+      return `请分析以下GitHub仓库信息，并只输出合法JSON对象。不要输出思考过程、Markdown、代码块标记、解释或任何额外文本。
 
-1. 一个简洁的中文概述（不超过50字），说明这个仓库的主要功能和用途
-2. 3-5个相关的应用类型标签（用中文，类似应用商店的分类，如：开发工具、Web应用、移动应用、数据库、AI工具等）
-3. 支持的平台类型（从以下选择：mac、windows、linux、ios、android、docker、web、cli）
+要求：
+- summary：中文概述，说明仓库的主要功能和用途，不超过50字。
+  禁止出现“我们被要求”“只输出JSON”“根据仓库信息”“summary/tags/platforms”等提示词复述。
+- tags：3-5个中文应用类型标签，请优先从提供的分类中选择。
+{CATEGORIES_INFO}
+- platforms：只能从 ["mac","windows","linux","ios","android","docker","web","cli"] 中选择；无法判断则为 []。
 
-重要：请严格使用中文进行分析和回复，无论原始README是什么语言。
-
-请以JSON格式回复：
+输出格式：
 {
-  "summary": "你的中文概述",
-  "tags": ["标签1", "标签2", "标签3", "标签4", "标签5"],
-  "platforms": ["platform1", "platform2", "platform3"]
+  "summary": "中文概述",
+  "tags": ["标签1", "标签2", "标签3"],
+  "platforms": ["web", "cli"]
 }
+
+平台线索：
+Dockerfile/docker-compose=docker；CLI/命令行/终端=cli；浏览器/前端/API=web；iOS/Swift/Xcode=ios；Android/Kotlin/Gradle=android；macOS/Homebrew=mac；Windows/.exe/MSI=windows；Linux/systemd/apt=linux。
 
 仓库信息：
-{REPO_INFO}
-
-重点关注实用性和准确的分类，帮助用户快速理解仓库的用途和支持的平台。`;
+{REPO_INFO}`;
     } else {
-      return `Please analyze this GitHub repository and provide:
+      return `Please analyze the following GitHub repository information and only output a valid JSON object. Do not output thinking process, Markdown, code block markers, explanations, or any extra text.
 
-1. A concise English overview (no more than 50 words) explaining the main functionality and purpose of this repository
-2. 3-5 relevant application type tags (in English, similar to app store categories, such as: development tools, web apps, mobile apps, database, AI tools, etc.)
-3. Supported platform types (choose from: mac, windows, linux, ios, android, docker, web, cli)
+Requirements:
+- summary: A concise English overview explaining the main functionality and purpose, no more than 50 words.
+  Do not include prompt restatements such as "asked to", "only output JSON", "based on repository information", or "summary/tags/platforms".
+- tags: 3-5 English application type tags, please prioritize from the provided categories.
+{CATEGORIES_INFO}
+- platforms: Must only choose from ["mac","windows","linux","ios","android","docker","web","cli"]; use [] if unable to determine.
 
-Important: Please strictly use English for analysis and response, regardless of the original README language.
-
-Please reply in JSON format:
+Output format:
 {
-  "summary": "Your English overview",
-  "tags": ["tag1", "tag2", "tag3", "tag4", "tag5"],
-  "platforms": ["platform1", "platform2", "platform3"]
+  "summary": "English overview",
+  "tags": ["tag1", "tag2", "tag3"],
+  "platforms": ["web", "cli"]
 }
 
-Repository information:
-{REPO_INFO}
+Platform hints:
+Dockerfile/docker-compose=docker; CLI/command-line/terminal=cli; browser/frontend/API=web; iOS/Swift/Xcode=ios; Android/Kotlin/Gradle=android; macOS/Homebrew=mac; Windows/.exe/MSI=windows; Linux/systemd/apt=linux.
 
-Focus on practicality and accurate categorization to help users quickly understand the repository's purpose and supported platforms.`;
+Repository information:
+{REPO_INFO}`;
     }
   }, [language]);
 
@@ -405,9 +469,32 @@ Focus on practicality and accurate categorization to help users quickly understa
                 <option value="openai-responses">OpenAI (Responses)</option>
                 <option value="claude">Claude</option>
                 <option value="gemini">Gemini</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="mimo">Xiaomi MiMo</option>
                 <option value="openai-compatible">OpenAI Compatible (Custom Endpoint)</option>
               </select>
             </div>
+
+            {form.apiType === 'mimo' && (
+              <div>
+                <label className="block text-sm font-medium text-gray-900 dark:text-text-secondary mb-1">
+                  {t('MiMo 渠道', 'MiMo Channel')} *
+                </label>
+                <select
+                  value={form.mimoPlan}
+                  onChange={(e) => setForm(prev => ({ ...prev, mimoPlan: e.target.value as MiMoPlan }))}
+                  className="w-full px-3 py-2 border border-black/[0.06] dark:border-white/[0.04] rounded-lg bg-white dark:bg-panel-dark text-gray-900 dark:text-text-primary focus:ring-2 focus:ring-brand-violet focus:border-transparent focus:outline-none"
+                >
+                  <option value="api">{t('API（按量付费）', 'API (Pay-as-you-go)')}</option>
+                  <option value="token-plan">{t('Token Plan（订阅制）', 'Token Plan (Subscription)')}</option>
+                </select>
+                <p className="text-xs text-gray-500 dark:text-text-tertiary mt-1">
+                  {form.mimoPlan === 'api'
+                    ? t('API Key 以 sk- 开头，端点 api.xiaomimimo.com', 'API Key starts with sk-, endpoint api.xiaomimimo.com')
+                    : t('API Key 以 tp- 开头，端点 token-plan-cn.xiaomimimo.com', 'API Key starts with tp-, endpoint token-plan-cn.xiaomimimo.com')}
+                </p>
+              </div>
+            )}
             
             <div>
               <label className="block text-sm font-medium text-gray-900 dark:text-text-secondary mb-1">
@@ -418,31 +505,10 @@ Focus on practicality and accurate categorization to help users quickly understa
                 value={form.baseUrl}
                 onChange={(e) => setForm(prev => ({ ...prev, baseUrl: e.target.value }))}
                 className="w-full px-3 py-2 border border-black/[0.06] dark:border-white/[0.04] rounded-lg bg-white dark:bg-panel-dark text-gray-900 dark:text-text-primary focus:ring-2 focus:ring-brand-violet focus:border-transparent focus:outline-none"
-                placeholder={
-                  form.apiType === 'openai' || form.apiType === 'openai-responses'
-                    ? 'https://api.openai.com/v1'
-                    : form.apiType === 'claude'
-                      ? 'https://api.anthropic.com/v1'
-                      : form.apiType === 'openai-compatible'
-                        ? 'https://integrate.api.nvidia.com/v1/chat/completions'
-                        : 'https://generativelanguage.googleapis.com/v1beta'
-                }
+                placeholder={getEndpointPlaceholder(form.apiType, form.mimoPlan)}
               />
               <p className="text-xs text-gray-500 dark:text-text-tertiary mt-1">
-                {form.apiType === 'openai-compatible'
-                  ? t(
-                      '填写完整的API调用地址，包含完整路径',
-                      'Enter the full API endpoint URL including the complete path'
-                    )
-                  : form.apiType === 'gemini'
-                    ? t(
-                        '只填到 v1beta 即可，路径会自动生成',
-                        'Only include the version prefix v1beta, the path will be generated automatically'
-                      )
-                    : t(
-                        '只填到版本号即可（如 .../v1 或 .../v1beta），不要包含 /chat/completions、/responses、/messages',
-                        'Only include the version prefix (e.g. .../v1 or .../v1beta). Do not include /chat/completions, /responses, or /messages.'
-                      )}
+                {getEndpointHelpText(form.apiType, t)}
               </p>
               {form.baseUrl && (
                 <p className="text-xs text-gray-500 dark:text-text-tertiary mt-1">

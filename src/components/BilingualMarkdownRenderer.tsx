@@ -80,7 +80,9 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
   const abortRef = useRef<AbortController | null>(null);
   const statusRef = useRef<TranslationStatus>('idle');
   const onHeadingsTranslatedRef = useRef(onHeadingsTranslated);
+  const onProgressRef = useRef(onProgress);
   onHeadingsTranslatedRef.current = onHeadingsTranslated;
+  onProgressRef.current = onProgress;
 
   const [internalDisplayMode, setInternalDisplayMode] = useState<DisplayMode>(defaultDisplayMode);
   const [status, setStatus] = useState<TranslationStatus>('idle');
@@ -211,7 +213,7 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
           processResults(htmlIndices, htmlResults);
           completedCount += htmlIndices.length;
           setProgress({ current: completedCount, total: segments.length });
-          onProgress?.(completedCount, segments.length);
+          onProgressRef.current?.(completedCount, segments.length);
         }
 
         if (plainTexts.length > 0) {
@@ -219,7 +221,7 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
           processResults(plainIndices, plainResults);
           completedCount += plainIndices.length;
           setProgress({ current: completedCount, total: segments.length });
-          onProgress?.(completedCount, segments.length);
+          onProgressRef.current?.(completedCount, segments.length);
         }
       }
 
@@ -234,7 +236,8 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
           'mt-1 pl-3 border-l-2 border-blue-400 dark:border-blue-500 text-gray-600 dark:text-text-tertiary text-sm leading-relaxed';
 
         if (segments[i].hasInlineCode) {
-          const codeRegex = /<code>([\s\S]*?)<\/code>/g;
+          // 修改正则以支持带属性的 code 标签（如 <code class="...">）
+          const codeRegex = /<code(?:\s+[^>]*)?>([\s\S]*?)<\/code>/g;
           let lastIndex = 0;
           let match: RegExpExecArray | null;
           while ((match = codeRegex.exec(translatedTexts[i])) !== null) {
@@ -279,7 +282,7 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
 
       updateStatus('translated');
       setProgress({ current: segments.length, total: segments.length });
-      onProgress?.(segments.length, segments.length);
+      onProgressRef.current?.(segments.length, segments.length);
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         updateStatus('idle');
@@ -288,7 +291,7 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
       setError(err instanceof Error ? err.message : 'Translation failed');
       updateStatus('error');
     }
-  }, [markdown, language, scan, updateStatus, removeTranslations, onProgress]);
+  }, [language, scan, updateStatus, removeTranslations]);
 
   const revert = useCallback(() => {
     if (abortRef.current) {
@@ -317,7 +320,7 @@ const BilingualMarkdownRenderer = forwardRef<BilingualMarkdownRendererHandle, Bi
       }
     }, 150);
     return () => clearTimeout(timer);
-  }, [markdown]);
+  }, [markdown, autoTranslate, revert, scan, translate]);
 
   useEffect(() => {
     return () => {

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { GripVertical, Star, StarOff, ExternalLink, Calendar, Bell, BellOff, Bot, Sparkles, Monitor, Smartphone, Globe, Terminal, Package, Edit3, BookOpen, Apple, Square, CheckSquare, Loader2 } from 'lucide-react';
+import { GripVertical, Star, StarOff, ExternalLink, Calendar, Bell, BellOff, Bot, Sparkles, Monitor, Smartphone, Globe, Terminal, Package, Edit3, BookOpen, Apple, Square, CheckSquare, Loader2, HelpCircle } from 'lucide-react';
 import { Repository, Category } from '../types';
 import { useAppStore } from '../store/useAppStore';
 import { getAICategory, getDefaultCategory } from '../utils/categoryUtils';
@@ -10,8 +10,10 @@ import { GitHubApiService } from '../services/githubApi';
 import { formatDistanceToNow } from 'date-fns';
 import { RepositoryEditModal } from './RepositoryEditModal';
 import { ReadmeModal } from './ReadmeModal';
+import { FloatingTooltip } from './FloatingTooltip';
 import { shallow } from 'zustand/shallow';
 import { useDialog } from '../hooks/useDialog';
+import { logger } from '../services/logger';
 
 // Selection-aware button component to centralize selectionMode disable logic
 interface SelectionAwareButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -88,13 +90,18 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
   allCategories
 }) => {
   const repoId = repository.id;
-  
+
+  const isSubscribed = useAppStore(
+    useCallback((state) => state.releaseSubscriptions.has(repoId), [repoId])
+  );
+  const isStoreAnalyzing = useAppStore(
+    useCallback((state) => state.analyzingRepositoryIds.has(repoId), [repoId])
+  );
+
   const {
-    isSubscribed,
     toggleReleaseSubscription,
     githubToken,
     activeAIConfig,
-    analyzingRepositoryIds,
     setAnalyzingRepository,
     language,
     updateRepository,
@@ -102,22 +109,18 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
   } = useAppStore(
     useCallback(
       (state) => ({
-        isSubscribed: state.releaseSubscriptions.has(repoId),
         toggleReleaseSubscription: state.toggleReleaseSubscription,
         githubToken: state.githubToken,
         activeAIConfig: state.activeAIConfig,
-        analyzingRepositoryIds: state.analyzingRepositoryIds,
         setAnalyzingRepository: state.setAnalyzingRepository,
         language: state.language,
         updateRepository: state.updateRepository,
         deleteRepository: state.deleteRepository
       }),
-      [repoId]
+      []
     ),
     shallow
   );
-
-  const isAnalyzing = analyzingRepositoryIds.has(repoId);
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -135,12 +138,13 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [readmeModalOpen, setReadmeModalOpen] = useState(false);
   const [showTooltip, setShowTooltip] = useState(false);
-  const [isTextTruncated, setIsTextTruncated] = useState(false);
+  const descTriggerRef = useRef<HTMLDivElement>(null);
+  const tooltipHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [unstarring, setUnstarring] = useState(false);
   const [showDragHint, setShowDragHint] = useState(false);
   const dragHintTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const descriptionRef = useRef<HTMLParagraphElement>(null);
+  const [isLocallyAnalyzing, setIsLocallyAnalyzing] = useState(false);
+  const isAnalyzing = isLocallyAnalyzing || isStoreAnalyzing;
 
   // 高亮搜索关键词的工具函数 - 使用缓存优化
   const highlightSearchTerm = useCallback((text: string, searchTerm: string): React.ReactNode => {
@@ -176,28 +180,17 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
     return result;
   }, []);
 
-  // Check if text is actually truncated by comparing scroll height with client height
+  // Cleanup timeouts on unmount
   useEffect(() => {
-    const checkTruncation = () => {
-      if (descriptionRef.current) {
-        const element = descriptionRef.current;
-        const isTruncated = element.scrollHeight > element.clientHeight;
-        setIsTextTruncated(isTruncated);
-      }
-    };
-
-    // Check truncation after component mounts and when content changes
-    checkTruncation();
-
-    // Also check on window resize
-    window.addEventListener('resize', checkTruncation);
     return () => {
-      window.removeEventListener('resize', checkTruncation);
       if (dragHintTimeoutRef.current) {
         clearTimeout(dragHintTimeoutRef.current);
       }
+      if (tooltipHideTimerRef.current) {
+        clearTimeout(tooltipHideTimerRef.current);
+      }
     };
-  }, [repository, showAISummary]);
+  }, []);
 
   const formatNumber = (num: number) => {
     if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
@@ -306,6 +299,15 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    const analysisStartedAt = performance.now();
+    setIsLocallyAnalyzing(true);
+    requestAnimationFrame(() => {
+      logger.info('ai.performance', 'Repository card AI spinner painted', {
+        repoId,
+        fullName: repository.full_name,
+        elapsedMs: Math.round(performance.now() - analysisStartedAt),
+      });
+    });
     setAnalyzingRepository(repoId, true);
     try {
       const result = await analyzeRepository({
@@ -314,7 +316,20 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
         aiConfig: activeConfig,
         language,
         categories: allCategories,
+        onProgress: (status) => {
+          logger.info('ai.performance', 'Repository card AI analysis step', {
+            repoId,
+            fullName: repository.full_name,
+            status,
+            elapsedMs: Math.round(performance.now() - analysisStartedAt),
+          });
+        },
         signal: controller.signal,
+      });
+      logger.info('ai.performance', 'Repository card AI request completed', {
+        repoId,
+        fullName: repository.full_name,
+        elapsedMs: Math.round(performance.now() - analysisStartedAt),
       });
 
       if (controller.signal.aborted) return;
@@ -327,11 +342,19 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
         custom_category: result.custom_category,
         category_locked: result.category_locked,
         analyzed_at: result.analyzed_at,
-        analysis_failed: result.analysis_failed
+        analysis_failed: result.analysis_failed,
+        analysis_error: undefined,
       };
 
+      const updateStartedAt = performance.now();
       updateRepository(updatedRepo);
       await forceSyncToBackend();
+      logger.info('ai.performance', 'Repository card AI result stored', {
+        repoId,
+        fullName: repository.full_name,
+        updateMs: Math.round(performance.now() - updateStartedAt),
+        elapsedMs: Math.round(performance.now() - analysisStartedAt),
+      });
 
       const successMessage = repository.analyzed_at
         ? (language === 'zh' ? 'AI重新分析完成！' : 'AI re-analysis completed!')
@@ -342,19 +365,31 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
       if (!controller.signal.aborted) {
         console.error('AI analysis failed:', error);
 
-        const failedResult = createFailedAnalysisResult();
+        const errorMsg = error instanceof Error && error.message
+          ? error.message
+          : (language === 'zh' ? 'AI分析失败，请检查AI配置和网络连接' : 'AI analysis failed, please check AI configuration and network connection');
+        const failedResult = createFailedAnalysisResult(errorMsg);
         const failedRepo = {
           ...repository,
           analyzed_at: failedResult.analyzed_at,
-          analysis_failed: failedResult.analysis_failed
+          analysis_failed: failedResult.analysis_failed,
+          analysis_error: failedResult.analysis_error,
         };
 
+        const updateStartedAt = performance.now();
         updateRepository(failedRepo);
         await forceSyncToBackend();
+        logger.info('ai.performance', 'Repository card AI failure stored', {
+          repoId,
+          fullName: repository.full_name,
+          updateMs: Math.round(performance.now() - updateStartedAt),
+          elapsedMs: Math.round(performance.now() - analysisStartedAt),
+        });
 
         toast(language === 'zh' ? 'AI分析失败，请检查AI配置和网络连接。' : 'AI analysis failed. Please check AI configuration and network connection.', 'error');
       }
     } finally {
+      setIsLocallyAnalyzing(false);
       if (!controller.signal.aborted) {
         setAnalyzingRepository(repoId, false);
       }
@@ -463,7 +498,7 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
       isExplicitlyCleared,
       isCustomized
     };
-  }, [repository.custom_description, repository.description, repository.ai_summary, repository.analysis_failed, repository.analyzed_at, repository.custom_tags, repository.ai_tags, repository.topics, repository.custom_category, repository.category_locked, showAISummary, language, allCategories]);
+  }, [repository, showAISummary, language, allCategories]);
 
   // 使用 useMemo 缓存标签计算
   // 逻辑：优先显示自定义标签，如果没有则按AI分析状态显示AI标签或Topics
@@ -653,6 +688,14 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
   // 使用 ref 来跟踪是否已经处理了点击
   const isProcessingClickRef = useRef(false);
 
+  const hideDescriptionTooltip = useCallback(() => {
+    if (tooltipHideTimerRef.current) {
+      clearTimeout(tooltipHideTimerRef.current);
+      tooltipHideTimerRef.current = null;
+    }
+    setShowTooltip(false);
+  }, []);
+
   // 使用 useCallback 优化事件处理函数
   const handleCardClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     // 防止重复处理
@@ -693,9 +736,10 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
       return;
     }
 
-    // 打开 README 模态框
+    // 打开 README 模态框前隐藏描述悬浮提示，避免遮挡预览层
+    hideDescriptionTooltip();
     setReadmeModalOpen(true);
-  }, [selectionMode, onSelect, repository.id]);
+  }, [selectionMode, onSelect, repository.id, hideDescriptionTooltip]);
 
   // 处理鼠标按下事件，阻止焦点变化导致页面滚动
   const handleMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
@@ -716,12 +760,14 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       if (selectionMode && onSelect) {
+        hideDescriptionTooltip();
         onSelect(repository.id);
       } else {
+        hideDescriptionTooltip();
         setReadmeModalOpen(true);
       }
     }
-  }, [selectionMode, onSelect, repository.id, isModalOpen]);
+  }, [selectionMode, onSelect, repository.id, isModalOpen, hideDescriptionTooltip]);
 
   // 使用 useMemo 缓存卡片类名，避免重复计算
   const cardClassName = useMemo(() => {
@@ -875,30 +921,30 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
         </div>
       </div>
 
-      {/* Description with Tooltip - Enhanced for Light Mode */}
+      {/* Description with Tooltip */}
       <div className="mb-4 flex-1">
         <div
+          ref={descTriggerRef}
           className="relative group"
-          onMouseEnter={() => isTextTruncated && setShowTooltip(true)}
-          onMouseLeave={() => setShowTooltip(false)}
+          onMouseEnter={() => { if (tooltipHideTimerRef.current) clearTimeout(tooltipHideTimerRef.current); setShowTooltip(true); }}
+          onMouseLeave={() => { tooltipHideTimerRef.current = setTimeout(() => setShowTooltip(false), 150); }}
+          onFocus={() => { if (tooltipHideTimerRef.current) clearTimeout(tooltipHideTimerRef.current); setShowTooltip(true); }}
+          onBlur={() => { tooltipHideTimerRef.current = setTimeout(() => setShowTooltip(false), 150); }}
+          onTouchStart={() => setShowTooltip((v) => !v)}
+          tabIndex={0}
         >
           <p
-            ref={descriptionRef}
             className="text-gray-800 dark:text-text-secondary text-[13px] leading-[1.625] line-clamp-3 mb-2 transition-colors duration-200 hover:text-gray-900 dark:hover:text-text-primary rounded px-1 -mx-1 hover:bg-gray-50/50 dark:hover:bg-white/[0.02]"
           >
             {highlightSearchTerm(displayContent.content, searchQuery)}
           </p>
-
-          {/* Enhanced Tooltip - Optimized for Light Mode Readability */}
-          {isTextTruncated && showTooltip && (
-            <div className="absolute z-50 bottom-full left-0 right-0 mb-2 p-4 bg-white dark:bg-surface-3 text-gray-900 dark:text-text-primary text-[13px] leading-[1.625] rounded-xl shadow-dialog border border-gray-200/80 dark:border-white/[0.04] animate-fade-in max-h-[280px] overflow-y-auto scrollbar-auto">
-              <div className="whitespace-pre-wrap break-words pr-2">
-                {highlightSearchTerm(displayContent.content, searchQuery)}
-              </div>
-              {/* Arrow with Light Mode Optimization */}
-              <div className="absolute top-full left-4 w-0 h-0 border-l-[6px] border-l-transparent border-r-[6px] border-r-transparent border-t-[6px] border-t-white dark:border-t-surface-3 drop-shadow-sm"></div>
-            </div>
-          )}
+          <FloatingTooltip
+            content={highlightSearchTerm(displayContent.content, searchQuery)}
+            visible={showTooltip}
+            triggerRef={descTriggerRef}
+            onMouseEnter={() => { if (tooltipHideTimerRef.current) clearTimeout(tooltipHideTimerRef.current); }}
+            onMouseLeave={() => { tooltipHideTimerRef.current = setTimeout(() => setShowTooltip(false), 150); }}
+          />
         </div>
 
         {/* 方案一：同时显示多个状态标签 */}
@@ -915,6 +961,15 @@ const RepositoryCardComponent: React.FC<RepositoryCardProps> = ({
             <div className="flex items-center space-x-1 text-xs text-status-red dark:text-status-red" title={language === 'zh' ? 'AI分析失败，点击AI按钮重新分析' : 'AI analysis failed, click AI button to retry'}>
               <Bot className="w-3 h-3" />
               <span>{language === 'zh' ? '分析失败' : 'Failed'}</span>
+              <div className="group relative">
+                <HelpCircle className="w-3 h-3 text-status-red/70 dark:text-status-red/70 cursor-help" />
+                <div className="absolute left-0 top-full mt-2 w-72 max-w-xs p-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-white text-xs rounded-lg shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-[9999] whitespace-normal break-words">
+                  <p className="text-gray-600 dark:text-gray-300 leading-relaxed">
+                    {repository.analysis_error || (language === 'zh' ? 'AI分析失败，请检查AI配置和网络连接' : 'AI analysis failed, please check AI configuration and network connection')}
+                  </p>
+                  <div className="absolute top-[-4px] left-3 w-2 h-2 bg-white dark:bg-gray-800 border-l border-t border-gray-200 dark:border-gray-700 transform rotate-45"></div>
+                </div>
+              </div>
             </div>
           ) : displayContent.isAnalyzed ? (
             <div 
@@ -1055,6 +1110,7 @@ export const RepositoryCard = React.memo(RepositoryCardComponent, (prevProps, ne
     prevProps.repository.id === nextProps.repository.id &&
     prevProps.repository.analyzed_at === nextProps.repository.analyzed_at &&
     prevProps.repository.analysis_failed === nextProps.repository.analysis_failed &&
+    prevProps.repository.analysis_error === nextProps.repository.analysis_error &&
     prevProps.repository.ai_summary === nextProps.repository.ai_summary &&
     prevProps.repository.ai_tags === nextProps.repository.ai_tags &&
     prevProps.repository.ai_platforms === nextProps.repository.ai_platforms &&

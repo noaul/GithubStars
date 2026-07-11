@@ -22,12 +22,14 @@ export interface Repository {
   ai_platforms?: string[];
   analyzed_at?: string;
   analysis_failed?: boolean;
+  analysis_error?: string;
   subscribed_to_releases?: boolean;
   custom_description?: string;
   custom_tags?: string[];
   custom_category?: string;
   category_locked?: boolean;
   last_edited?: string;
+  vector_indexed_at?: string;  // ISO timestamp of last successful vector indexing
   last_release_fetch_time?: string;  // ISO timestamp, for incremental sync
   has_fetched_releases?: boolean;   // whether this repo has been synced for releases
 }
@@ -62,7 +64,44 @@ export interface Release {
   is_read?: boolean;
 }
 
+export type ReleaseSourceId = 'starred-release-subscription' | 'watch-custom-release' | 'custom-release';
+
+export interface CustomReleaseRepository {
+  id: number;
+  name: string;
+  full_name: string;
+  html_url: string;
+  owner: {
+    login: string;
+    avatar_url: string;
+  };
+  has_fetched_releases?: boolean;
+  last_release_fetch_time?: string;
+  source_added_at?: string;
+  release_hidden?: boolean;
+}
+
+export interface ReleaseSourceSettings {
+  enabledSourceIds: ReleaseSourceId[];
+  watchCustomReleaseRepos: CustomReleaseRepository[];
+  customReleaseRepos: CustomReleaseRepository[];
+}
+
+export const defaultReleaseSourceSettings: ReleaseSourceSettings = {
+  enabledSourceIds: ['starred-release-subscription'],
+  watchCustomReleaseRepos: [],
+  customReleaseRepos: [],
+};
+
 // Fork types
+export interface GitHubOrganization {
+  id: number;
+  login: string;
+  avatar_url: string;
+  description: string | null;
+  html_url: string;
+}
+
 export interface ForkRepo {
   id: number;
   name: string;
@@ -126,8 +165,102 @@ export interface GitHubUser {
   email: string | null;
 }
 
-export type AIApiType = 'openai' | 'openai-responses' | 'claude' | 'gemini' | 'openai-compatible';
+export interface GistFile {
+  filename: string;
+  type: string | null;
+  language: string | null;
+  raw_url?: string;
+  size: number;
+  truncated?: boolean;
+  content?: string;
+}
+
+export interface Gist {
+  id: string;
+  description: string | null;
+  public: boolean;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  comments: number;
+  owner: {
+    login: string;
+    avatar_url: string;
+    html_url?: string;
+  } | null;
+  files: Record<string, GistFile>;
+  starred?: boolean;
+  ai_summary?: string;
+  analyzed_at?: string;
+  analysis_failed?: boolean;
+  analysis_error?: string;
+  last_edited?: string;
+}
+
+export type GistCategoryId = 'all' | 'starred' | 'mine';
+
+export interface GistSearchFilters {
+  query: string;
+  sortBy: 'updated' | 'created' | 'name' | 'files';
+  sortOrder: 'desc' | 'asc';
+  isAnalyzed?: boolean;
+}
+
+export type AIApiType = 'openai' | 'openai-responses' | 'claude' | 'gemini' | 'deepseek' | 'mimo' | 'openai-compatible';
+
+// Embedding 提供商类型
+export type EmbeddingApiType = 'openai' | 'openai-compatible' | 'gemini' | 'cohere' | 'ollama' | 'siliconflow';
+
+// Embedding 配置（结构与 AIConfig/WebDAVConfig 平行）
+export interface EmbeddingConfig {
+  id: string;
+  name: string;
+  apiType: EmbeddingApiType;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  dimensions: number;
+  isActive: boolean;
+  apiKeyStatus?: SecretStatus;
+}
+
+// 索引内容模式
+export type VectorIndexMode = 'description' | 'readme';
+
+// 向量搜索整体配置（持久化 + 同步，不含运行时状态）
+export interface VectorSearchConfig {
+  enabled: boolean;
+  workerUrl: string;
+  authToken: string;
+  embeddingConfigId: string;
+  indexMode: VectorIndexMode;
+  readmeMaxChars: number;  // README 截取字符数，默认 6000
+  // 搜索参数（可选，有默认值）
+  searchThreshold?: number;   // 相似度阈值，默认 0.35
+  searchTopK?: number;        // 返回结果数，默认 30
+  enableHyDE?: boolean;       // 是否启用 HyDE 查询预处理，默认 true
+  enableReranking?: boolean;  // 是否启用 LLM 语义重排序，默认 true
+  // 嵌入文本格式版本，buildEmbeddingText 格式变化时递增
+  embeddingFormatVersion?: number;
+}
+
+export interface VectorSearchStatus {
+  connected: boolean;
+  vectorCount: number;
+  dimensions: number;
+  lastSyncAt?: string;
+  error?: string;
+}
+
+export interface VectorIndexingState {
+  isIndexing: boolean;
+  phase: 'readme' | 'embedding' | 'uploading' | null;
+  phaseDone: number;
+  phaseTotal: number;
+  result: { indexed: number; skipped: number; errors: number; error?: string } | null;
+}
 export type AIReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
+export type MiMoPlan = 'api' | 'token-plan';
 
 export type SecretStatus = 'ok' | 'empty' | 'decrypt_failed';
 
@@ -143,6 +276,7 @@ export interface AIConfig {
   useCustomPrompt?: boolean; // 是否使用自定义提示词
   concurrency?: number; // AI分析并发数，默认为1
   reasoningEffort?: AIReasoningEffort; // OpenAI GPT-5/Responses 可选 reasoning 强度
+  mimoPlan?: MiMoPlan; // MiMo 渠道：api（按量付费）或 token-plan（订阅制）
   apiKeyStatus?: SecretStatus;
 }
 
@@ -155,6 +289,24 @@ export interface WebDAVConfig {
   path: string;
   isActive: boolean;
   passwordStatus?: SecretStatus;
+}
+
+export type ProxyType = 'http' | 'socks5';
+
+export interface ProxyConfig {
+  enabled: boolean;
+  type: ProxyType;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+}
+
+export interface RpcDownloadConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secret?: string;
 }
 
 export interface SearchFilters {
@@ -190,22 +342,58 @@ export interface AssetFilter {
   icon?: string;
 }
 
+export type HeaderMenuId = 'repositories' | 'gists' | 'releases' | 'forks' | 'subscription' | 'settings';
+
+export interface HeaderMenuItem {
+  id: HeaderMenuId;
+  visible: boolean;
+  order: number;
+}
+
+export const defaultHeaderMenuConfig: HeaderMenuItem[] = [
+  { id: 'repositories', visible: true, order: 0 },
+  { id: 'gists', visible: true, order: 1 },
+  { id: 'releases', visible: true, order: 2 },
+  { id: 'forks', visible: true, order: 3 },
+  { id: 'subscription', visible: true, order: 4 },
+  { id: 'settings', visible: true, order: 5 },
+];
+
 export interface AppState {
   // Auth
   user: GitHubUser | null;
   githubToken: string | null;
   isAuthenticated: boolean;
+  hasHydrated: boolean;
   
   // Repositories
   repositories: Repository[];
   isLoading: boolean;
+  isSyncingStars: boolean;
   lastSync: string | null;
   analyzingRepositoryIds: Set<number>;
+
+  // Gists
+  gists: Gist[];
+  starredGists: Gist[];
+  gistSearchFilters: GistSearchFilters;
+  gistSearchResults: Gist[];
+  selectedGistCategory: GistCategoryId;
+  analyzingGistIds: Set<string>;
   
   // AI
   aiConfigs: AIConfig[];
   activeAIConfig: string | null;
-  
+
+  // Embedding
+  embeddingConfigs: EmbeddingConfig[];
+  activeEmbeddingConfig: string | null;
+
+  // Vector Search
+  vectorSearchConfig: VectorSearchConfig;
+  vectorSearchStatus?: VectorSearchStatus;
+  vectorIndexingState: VectorIndexingState;
+
   // WebDAV
   webdavConfigs: WebDAVConfig[];
   activeWebDAVConfig: string | null;
@@ -218,6 +406,7 @@ export interface AppState {
   // Releases
   releases: Release[];
   releaseSubscriptions: Set<number>;
+  releaseSourceSettings: ReleaseSourceSettings;
   readReleases: Set<number>; // 新增：已读Release
   
   // Categories
@@ -232,11 +421,12 @@ export interface AppState {
   
   // UI
   theme: 'light' | 'dark';
-  currentView: 'repositories' | 'releases' | 'forks' | 'settings' | 'subscription';
+  currentView: 'repositories' | 'gists' | 'releases' | 'forks' | 'settings' | 'subscription';
   selectedCategory: string;
   language: 'zh' | 'en';
   isSidebarCollapsed: boolean;
   readmeModalOpen: boolean;
+  headerMenuConfig: HeaderMenuItem[];
   
   // Update
   updateNotification: UpdateNotification | null;
@@ -246,6 +436,10 @@ export interface AppState {
 
   // Backend
   backendApiSecret: string | null;
+
+  // Network Proxy
+  proxyConfig: ProxyConfig;
+  rpcDownloadConfig: RpcDownloadConfig;
 
   // Fork Timeline View
   forks: ForkRepo[];
@@ -260,11 +454,16 @@ export interface AppState {
 
   // Release Timeline View
   releaseViewMode: 'timeline' | 'repository';
+  releaseShowMode: 'all' | 'unread';
+  releaseLatestMode: 'all' | 'latest';
   releaseSelectedFilters: string[];
   releaseSearchQuery: string;
   releaseExpandedRepositories: Set<number>;
   releaseIsRefreshing: boolean;
   includePreRelease: boolean;  // whether to include pre-release in refresh
+
+  // Backup/Export key inclusion preference
+  includeKeysInBackup: boolean;
 
   // Discovery
   discoveryChannels: DiscoveryChannel[];

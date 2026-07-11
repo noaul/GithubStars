@@ -3,8 +3,8 @@ import { Download, Upload, RefreshCw, Cloud, AlertCircle } from 'lucide-react';
 import { AIConfig, WebDAVConfig } from '../../types';
 import { useAppStore } from '../../store/useAppStore';
 import { WebDAVService } from '../../services/webdavService';
-import { discoveryAnalysisStorage } from '../../services/discoveryAnalysisStorage';
 import { useDialog } from '../../hooks/useDialog';
+import { IncludeKeysToggle } from './IncludeKeysToggle';
 
 interface BackupPanelProps {
   t: (zh: string, en: string) => string;
@@ -20,6 +20,10 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
     webdavConfigs,
     activeWebDAVConfig,
     lastBackup,
+    proxyConfig,
+    rpcDownloadConfig,
+    backendApiSecret,
+    includeKeysInBackup,
     setLastBackup,
     setRepositories,
     setReleases,
@@ -33,6 +37,9 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
     addWebDAVConfig,
     updateWebDAVConfig,
     deleteWebDAVConfig,
+    setProxyConfig,
+    setRpcDownloadConfig,
+    setBackendApiSecret,
   } = useAppStore();
 
   const { toast, confirm } = useDialog();
@@ -52,33 +59,31 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
     try {
       const webdavService = new WebDAVService(activeConfig);
 
-      // 导出发现页面的AI分析结果
-      const discoveryAnalyses: Record<number, unknown> = {};
-      try {
-        const allAnalyses = await discoveryAnalysisStorage.loadAllAnalyses();
-        allAnalyses.forEach((data, repoId) => {
-          discoveryAnalyses[repoId] = data;
-        });
-      } catch (e) {
-        console.warn('导出发现分析数据失败:', e);
-      }
-
       const backupData = {
         repositories,
         releases,
         customCategories,
         hiddenDefaultCategoryIds,
-        discoveryAnalyses,
         aiConfigs: aiConfigs.map(config => ({
           ...config,
-          apiKey: config.apiKey ? '***' : ''
+          apiKey: includeKeysInBackup ? config.apiKey : (config.apiKey ? '***' : '')
         })),
         webdavConfigs: webdavConfigs.map(config => ({
           ...config,
-          password: config.password ? '***' : ''
+          password: includeKeysInBackup ? config.password : (config.password ? '***' : '')
         })),
+        proxyConfig: {
+          ...proxyConfig,
+          password: includeKeysInBackup ? proxyConfig.password : (proxyConfig.password ? '***' : ''),
+        },
+        rpcDownloadConfig: {
+          ...rpcDownloadConfig,
+          secret: includeKeysInBackup ? rpcDownloadConfig.secret : (rpcDownloadConfig.secret ? '***' : ''),
+        },
+        backendApiSecret: includeKeysInBackup ? backendApiSecret : (backendApiSecret ? '***' : null),
+        includeKeysInBackup,
         exportedAt: new Date().toISOString(),
-        version: '1.1'
+        version: '1.0'
       };
 
       const filename = `github-stars-backup-${new Date().toISOString().split('T')[0]}.json`;
@@ -133,6 +138,7 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
 
       try {
         const backupData = JSON.parse(backupContent);
+        const backupIncludedKeys = backupData.includeKeysInBackup ?? true;
 
         if (Array.isArray(backupData.repositories)) {
           setRepositories(backupData.repositories);
@@ -204,13 +210,13 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
                   useCustomPrompt: cfg.useCustomPrompt,
                   concurrency: cfg.concurrency,
                   reasoningEffort: cfg.reasoningEffort,
-                  apiKey: cfg.apiKey || existing.apiKey,
+                  apiKey: backupIncludedKeys && cfg.apiKey && cfg.apiKey !== '***' ? cfg.apiKey : existing.apiKey,
                   isActive: existing.isActive,
                 });
               } else {
                 addAIConfig({
                   ...cfg,
-                  apiKey: cfg.apiKey || '',
+                  apiKey: backupIncludedKeys && cfg.apiKey && cfg.apiKey !== '***' ? cfg.apiKey : '',
                   isActive: cfg.isActive,
                 });
               }
@@ -221,21 +227,7 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
         }
 
         try {
-          if (backupData.discoveryAnalyses && typeof backupData.discoveryAnalyses === 'object') {
-            const entries = Object.entries(backupData.discoveryAnalyses);
-            for (const [repoIdStr, data] of entries) {
-              const repoId = Number(repoIdStr);
-              if (!isNaN(repoId) && data) {
-                await discoveryAnalysisStorage.saveAnalysis(repoId, data as Parameters<typeof discoveryAnalysisStorage.saveAnalysis>[1]);
-              }
-            }
-          }
-        } catch (e) {
-          console.warn('恢复发现分析数据时发生问题：', e);
-        }
-
-        try {
-          if (Array.isArray(backupData.webdavConfigs)) {
+          if (backupData.webdavConfigs && Array.isArray(backupData.webdavConfigs)) {
             const latestWebDAVConfigs = useAppStore.getState().webdavConfigs;
             const currentMap = new Map(latestWebDAVConfigs.map((c: WebDAVConfig) => [c.id, c]));
             const backupIdSet = new Set((backupData.webdavConfigs as WebDAVConfig[]).map(cfg => cfg.id).filter(Boolean));
@@ -253,13 +245,13 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
                   url: cfg.url,
                   username: cfg.username,
                   path: cfg.path,
-                  password: cfg.password || existing.password,
+                  password: backupIncludedKeys && cfg.password && cfg.password !== '***' ? cfg.password : existing.password,
                   isActive: existing.isActive,
                 });
               } else {
                 addWebDAVConfig({
                   ...cfg,
-                  password: cfg.password || '',
+                  password: backupIncludedKeys && cfg.password && cfg.password !== '***' ? cfg.password : '',
                   isActive: false,
                 });
               }
@@ -269,9 +261,47 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
           console.warn('恢复 WebDAV 配置时发生问题：', e);
         }
 
+        try {
+          if (backupData.proxyConfig && typeof backupData.proxyConfig === 'object') {
+            const latestProxyConfig = useAppStore.getState().proxyConfig;
+            const backupProxyConfig = backupData.proxyConfig as typeof latestProxyConfig;
+            setProxyConfig({
+              ...backupProxyConfig,
+              password: backupIncludedKeys && backupProxyConfig.password && backupProxyConfig.password !== '***'
+                ? backupProxyConfig.password
+                : latestProxyConfig.password,
+            });
+          }
+        } catch (e) {
+          console.warn('恢复代理配置时发生问题：', e);
+        }
+
+        try {
+          if (backupData.rpcDownloadConfig && typeof backupData.rpcDownloadConfig === 'object') {
+            const latestRpcDownloadConfig = useAppStore.getState().rpcDownloadConfig;
+            const backupRpcDownloadConfig = backupData.rpcDownloadConfig as typeof latestRpcDownloadConfig;
+            setRpcDownloadConfig({
+              ...backupRpcDownloadConfig,
+              secret: backupIncludedKeys && backupRpcDownloadConfig.secret && backupRpcDownloadConfig.secret !== '***'
+                ? backupRpcDownloadConfig.secret
+                : latestRpcDownloadConfig.secret,
+            });
+          }
+        } catch (e) {
+          console.warn('恢复远程下载配置时发生问题：', e);
+        }
+
+        try {
+          if (backupIncludedKeys && backupData.backendApiSecret !== undefined && backupData.backendApiSecret !== '***') {
+            setBackendApiSecret(typeof backupData.backendApiSecret === 'string' ? backupData.backendApiSecret : null);
+          }
+        } catch (e) {
+          console.warn('恢复后端 API 密钥时发生问题：', e);
+        }
+
         toast(t(
-          `已从备份恢复数据：仓库 ${backupData.repositories?.length ?? 0}，发布 ${backupData.releases?.length ?? 0}，自定义分类 ${backupData.customCategories?.length ?? 0}，发现分析 ${Object.keys(backupData.discoveryAnalyses ?? {}).length}。`,
-          `Data restored from backup: repositories ${backupData.repositories?.length ?? 0}, releases ${backupData.releases?.length ?? 0}, custom categories ${backupData.customCategories?.length ?? 0}, discovery analyses ${Object.keys(backupData.discoveryAnalyses ?? {}).length}.`
+          `已从备份恢复数据：仓库 ${backupData.repositories?.length ?? 0}，发布 ${backupData.releases?.length ?? 0}，自定义分类 ${backupData.customCategories?.length ?? 0}。`,
+          `Data restored from backup: repositories ${backupData.repositories?.length ?? 0}, releases ${backupData.releases?.length ?? 0}, custom categories ${backupData.customCategories?.length ?? 0}.`
         ), 'success');
       } catch (error) {
         console.error('Restore failed:', error);
@@ -318,6 +348,8 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
           </p>
         </div>
       )}
+
+      <IncludeKeysToggle t={t} />
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="p-6 bg-light-bg dark:bg-white/[0.04] rounded-lg border border-black/[0.06] dark:border-white/[0.04]">
@@ -378,10 +410,9 @@ export const BackupPanel: React.FC<BackupPanelProps> = ({ t }) => {
           {t('备份内容包括：', 'Backup includes:')}
         </h4>
         <ul className="text-sm text-gray-700 dark:text-text-tertiary space-y-1">
-          <li>• {t('GitHub Stars 仓库列表（含AI分析结果、自定义分类）', 'GitHub Stars repository list (with AI analysis results & custom categories)')}</li>
+          <li>• {t('GitHub Stars 仓库列表', 'GitHub Stars repository list')}</li>
           <li>• {t('Release 发布信息', 'Release information')}</li>
           <li>• {t('自定义分类', 'Custom categories')}</li>
-          <li>• {t('发现页面AI分析结果', 'Discovery page AI analysis results')}</li>
           <li>• {t('AI 服务配置', 'AI service configurations')}</li>
           <li>• {t('WebDAV 配置', 'WebDAV configurations')}</li>
         </ul>

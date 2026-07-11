@@ -8,6 +8,7 @@ interface RepositoryAnalysisSnapshot {
   ai_platforms: string[];
   analyzed_at: string | null;
   analysis_failed: boolean | null;
+  analysis_error: string | null;
   custom_category: string | null;
   category_locked: boolean | null;
   updated_at: string;
@@ -26,6 +27,7 @@ const hasRestorableData = (repo: Repository): boolean =>
   (Array.isArray(repo.ai_platforms) && repo.ai_platforms.length > 0) ||
   !!repo.analyzed_at ||
   repo.analysis_failed === true ||
+  !!repo.analysis_error ||
   repo.custom_category !== undefined ||
   repo.category_locked === true;
 
@@ -37,6 +39,7 @@ const createSnapshot = (repo: Repository): RepositoryAnalysisSnapshot => ({
   ai_platforms: Array.isArray(repo.ai_platforms) ? repo.ai_platforms : [],
   analyzed_at: repo.analyzed_at ?? null,
   analysis_failed: repo.analysis_failed ?? null,
+  analysis_error: repo.analysis_error ?? null,
   custom_category: repo.custom_category ?? null,
   category_locked: repo.category_locked ?? null,
   updated_at: new Date().toISOString(),
@@ -92,6 +95,7 @@ const mergeSnapshot = (repo: Repository, snapshot: RepositoryAnalysisSnapshot): 
     ai_platforms: Array.isArray(repo.ai_platforms) && repo.ai_platforms.length > 0 ? repo.ai_platforms : snapshot.ai_platforms,
     analyzed_at: repo.analyzed_at || snapshot.analyzed_at || undefined,
     analysis_failed: repo.analysis_failed ?? snapshot.analysis_failed ?? undefined,
+    analysis_error: repo.analysis_error ?? snapshot.analysis_error ?? undefined,
     custom_category: repo.custom_category ?? snapshot.custom_category ?? undefined,
     category_locked: shouldRestoreCategory
       ? snapshot.category_locked ?? undefined

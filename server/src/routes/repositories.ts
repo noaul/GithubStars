@@ -3,7 +3,7 @@ import { getDb } from '../db/connection.js';
 
 const router = Router();
 
-// Helper to parse JSON columns safely
+/** Parse a JSON string column from the database, returning an empty array on failure. */
 function parseJsonColumn(value: unknown): unknown[] {
   if (typeof value !== 'string' || !value) return [];
   try {
@@ -12,12 +12,7 @@ function parseJsonColumn(value: unknown): unknown[] {
   } catch { return []; }
 }
 
-function stringifyJsonArrayColumn(value: unknown): string {
-  if (typeof value === 'string') return value;
-  return JSON.stringify(Array.isArray(value) ? value : []);
-}
-
-// Helper to transform DB row to API response
+/** Transform a database row into the API response shape, parsing JSON columns. */
 function transformRepo(row: Record<string, unknown>) {
   return {
     id: row.id,
@@ -40,45 +35,12 @@ function transformRepo(row: Record<string, unknown>) {
     analysis_failed: !!row.analysis_failed,
     custom_description: row.custom_description,
     custom_tags: parseJsonColumn(row.custom_tags),
-    custom_category: row.custom_category,
+    custom_category: row.custom_category ?? undefined,
     category_locked: !!row.category_locked,
     last_edited: row.last_edited,
     subscribed_to_releases: !!row.subscribed_to_releases,
+    vector_indexed_at: row.vector_indexed_at ?? undefined,
   };
-}
-
-function isFieldPresent(repo: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(repo, key);
-}
-
-function mergeRepoWithExisting(
-  repo: Record<string, unknown>,
-  existing: Record<string, unknown> | undefined
-): Record<string, unknown> {
-  if (!existing) return repo;
-
-  const merged = { ...repo };
-  const preservableFields = [
-    'ai_summary',
-    'ai_tags',
-    'ai_platforms',
-    'analyzed_at',
-    'analysis_failed',
-    'custom_description',
-    'custom_tags',
-    'custom_category',
-    'category_locked',
-    'last_edited',
-    'subscribed_to_releases',
-  ];
-
-  for (const field of preservableFields) {
-    if (!isFieldPresent(repo, field)) {
-      merged[field] = existing[field];
-    }
-  }
-
-  return merged;
 }
 
 // GET /api/repositories
@@ -156,19 +118,51 @@ router.put('/api/repositories', (req, res) => {
         res.status(400).json({ error: 'Each repository must have a valid non-negative stargazers_count', code: 'INVALID_STARGAZERS_COUNT' });
         return;
       }
+      // 校验 vector_indexed_at：允许 null/undefined 或合法 ISO 8601 字符串
+      if (repo.vector_indexed_at !== null && repo.vector_indexed_at !== undefined && repo.vector_indexed_at !== '') {
+        if (typeof repo.vector_indexed_at !== 'string' || isNaN(Date.parse(repo.vector_indexed_at))) {
+          res.status(400).json({ error: 'vector_indexed_at must be an ISO 8601 string or null', code: 'INVALID_VECTOR_INDEXED_AT' });
+          return;
+        }
+      }
     }
 
     const stmt = db.prepare(`
-      INSERT OR REPLACE INTO repositories (
+      INSERT INTO repositories (
         id, name, full_name, description, html_url, stargazers_count, language,
         created_at, updated_at, pushed_at, starred_at,
         owner_login, owner_avatar_url, topics,
         ai_summary, ai_tags, ai_platforms, analyzed_at, analysis_failed,
         custom_description, custom_tags, custom_category, category_locked, last_edited,
-        subscribed_to_releases
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        subscribed_to_releases, vector_indexed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        full_name = excluded.full_name,
+        description = excluded.description,
+        html_url = excluded.html_url,
+        stargazers_count = excluded.stargazers_count,
+        language = excluded.language,
+        created_at = excluded.created_at,
+        updated_at = excluded.updated_at,
+        pushed_at = excluded.pushed_at,
+        starred_at = excluded.starred_at,
+        owner_login = excluded.owner_login,
+        owner_avatar_url = excluded.owner_avatar_url,
+        topics = excluded.topics,
+        ai_summary = CASE WHEN excluded.ai_summary IS NOT NULL AND excluded.ai_summary != '' THEN excluded.ai_summary ELSE repositories.ai_summary END,
+        ai_tags = CASE WHEN excluded.ai_tags IS NOT NULL AND excluded.ai_tags != '[]' THEN excluded.ai_tags ELSE repositories.ai_tags END,
+        ai_platforms = CASE WHEN excluded.ai_platforms IS NOT NULL AND excluded.ai_platforms != '[]' THEN excluded.ai_platforms ELSE repositories.ai_platforms END,
+        analyzed_at = CASE WHEN excluded.analyzed_at IS NOT NULL AND excluded.analyzed_at != '' THEN excluded.analyzed_at ELSE repositories.analyzed_at END,
+        analysis_failed = CASE WHEN excluded.analysis_failed IS NOT NULL THEN excluded.analysis_failed ELSE repositories.analysis_failed END,
+        custom_description = CASE WHEN excluded.custom_description IS NOT NULL AND excluded.custom_description != '' THEN excluded.custom_description ELSE repositories.custom_description END,
+        custom_tags = CASE WHEN excluded.custom_tags IS NOT NULL AND excluded.custom_tags != '[]' THEN excluded.custom_tags ELSE repositories.custom_tags END,
+        custom_category = CASE WHEN excluded.custom_category IS NOT NULL THEN excluded.custom_category ELSE repositories.custom_category END,
+        category_locked = CASE WHEN excluded.category_locked IS NOT NULL THEN excluded.category_locked ELSE repositories.category_locked END,
+        last_edited = CASE WHEN excluded.last_edited IS NOT NULL AND excluded.last_edited != '' THEN excluded.last_edited ELSE repositories.last_edited END,
+        subscribed_to_releases = CASE WHEN excluded.subscribed_to_releases IS NOT NULL THEN excluded.subscribed_to_releases ELSE repositories.subscribed_to_releases END,
+        vector_indexed_at = CASE WHEN excluded.vector_indexed_at IS NOT NULL THEN excluded.vector_indexed_at ELSE repositories.vector_indexed_at END
     `);
-    const findExistingRepo = db.prepare('SELECT * FROM repositories WHERE id = ?');
 
     const deleteAllReleases = db.prepare('DELETE FROM releases');
     const deleteAllRepositories = db.prepare('DELETE FROM repositories');
@@ -197,9 +191,7 @@ router.put('/api/repositories', (req, res) => {
       }
 
       let count = 0;
-      for (const incomingRepo of repositories) {
-        const existingRepo = findExistingRepo.get(incomingRepo.id) as Record<string, unknown> | undefined;
-        const repo = mergeRepoWithExisting(incomingRepo, existingRepo);
+      for (const repo of repositories) {
         const owner = repo.owner as { login?: string; avatar_url?: string } | undefined;
         stmt.run(
           repo.id, repo.name, repo.full_name, repo.description ?? null,
@@ -207,15 +199,25 @@ router.put('/api/repositories', (req, res) => {
           repo.created_at ?? null, repo.updated_at ?? null, repo.pushed_at ?? null,
           repo.starred_at ?? null,
           owner?.login ?? '', owner?.avatar_url ?? null,
-          stringifyJsonArrayColumn(repo.topics),
+          JSON.stringify(Array.isArray(repo.topics) ? repo.topics : []),
           repo.ai_summary ?? null,
-          stringifyJsonArrayColumn(repo.ai_tags),
-          stringifyJsonArrayColumn(repo.ai_platforms),
-          repo.analyzed_at ?? null, (repo.analysis_failed === true || repo.analysis_failed === 1) ? 1 : 0,
+          JSON.stringify(Array.isArray(repo.ai_tags) ? repo.ai_tags : []),
+          JSON.stringify(Array.isArray(repo.ai_platforms) ? repo.ai_platforms : []),
+          repo.analyzed_at ?? null,
+          repo.analysis_failed === null || repo.analysis_failed === undefined
+            ? null
+            : (repo.analysis_failed === true || repo.analysis_failed === 1) ? 1 : 0,
           repo.custom_description ?? null,
-          stringifyJsonArrayColumn(repo.custom_tags),
-          repo.custom_category ?? null, (repo.category_locked === true || repo.category_locked === 1) ? 1 : 0, repo.last_edited ?? null,
-          (repo.subscribed_to_releases === true || repo.subscribed_to_releases === 1) ? 1 : 0
+          JSON.stringify(Array.isArray(repo.custom_tags) ? repo.custom_tags : []),
+          repo.custom_category ?? null,
+          repo.category_locked === null || repo.category_locked === undefined
+            ? null
+            : (repo.category_locked === true || repo.category_locked === 1) ? 1 : 0,
+          repo.last_edited ?? null,
+          repo.subscribed_to_releases === null || repo.subscribed_to_releases === undefined
+            ? null
+            : (repo.subscribed_to_releases === true || repo.subscribed_to_releases === 1) ? 1 : 0,
+          repo.vector_indexed_at ?? null
         );
         count++;
       }
@@ -249,9 +251,24 @@ router.patch('/api/repositories/:id', (req, res) => {
       category_locked: (v) => (v === true || v === 1) ? 1 : 0,
       last_edited: (v) => v,
       subscribed_to_releases: (v) => (v === true || v === 1) ? 1 : 0,
+      // 规范化：null/undefined/空字符串 → null；仅接受字符串（ISO 时间戳）
+      vector_indexed_at: (v) =>
+        (v === null || v === undefined || v === '') ? null : v,
       description: (v) => v,
       name: (v) => v,
     };
+
+    // 校验 vector_indexed_at 类型：只允许 null 或 ISO 8601 字符串，拒绝数字/布尔/对象/非日期字符串
+    if ('vector_indexed_at' in updates) {
+      const v = updates.vector_indexed_at;
+      if (v !== null && v !== undefined && v !== '' && (typeof v !== 'string' || isNaN(Date.parse(v)))) {
+        res.status(400).json({
+          error: 'vector_indexed_at must be an ISO string or null',
+          code: 'INVALID_VECTOR_INDEXED_AT',
+        });
+        return;
+      }
+    }
 
     const setClauses: string[] = [];
     const values: unknown[] = [];

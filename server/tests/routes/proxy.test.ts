@@ -1,109 +1,110 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mockAxios = vi.hoisted(() => Object.assign(vi.fn(), {
+  isAxiosError: (error: unknown) =>
+    typeof error === 'object' && error !== null && 'isAxiosError' in error,
+}));
+
+vi.mock('axios', () => ({
+  default: mockAxios,
+}));
+
 import { proxyRequest } from '../../src/services/proxyService.js';
 
-// Store original fetch
-const originalFetch = globalThis.fetch;
+const axiosResponse = (
+  status: number,
+  data: unknown,
+  headers: Record<string, string> = {}
+) => ({ status, data, headers });
 
 describe('proxyRequest', () => {
-  let mockFetch: ReturnType<typeof vi.fn>;
-
   beforeEach(() => {
-    mockFetch = vi.fn();
-    globalThis.fetch = mockFetch;
+    mockAxios.mockReset();
   });
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
     vi.restoreAllMocks();
   });
 
   it('should forward GET request and return JSON response', async () => {
     const responseData = { items: [1, 2, 3] };
-    const headers = new Headers({ 'content-type': 'application/json', 'x-ratelimit': '100' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve(responseData),
-      text: () => Promise.resolve(JSON.stringify(responseData)),
-    });
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, responseData, {
+      'content-type': 'application/json',
+      'x-ratelimit': '100',
+    }));
 
     const result = await proxyRequest({
       url: 'https://api.github.com/user/starred',
       method: 'GET',
-      headers: { 'Authorization': 'Bearer test-token' },
+      headers: { Authorization: 'Bearer test-token' },
     });
 
-    expect(result.status).toBe(200);
-    expect(result.data).toEqual(responseData);
-    expect(result.headers['content-type']).toBe('application/json');
-    expect(result.headers['x-ratelimit']).toBe('100');
-
-    expect(mockFetch).toHaveBeenCalledOnce();
-    const [calledUrl, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledUrl).toBe('https://api.github.com/user/starred');
-    expect(calledOptions.method).toBe('GET');
-    expect(calledOptions.headers['Authorization']).toBe('Bearer test-token');
-    expect(calledOptions.body).toBeUndefined();
+    expect(result).toEqual({
+      status: 200,
+      data: responseData,
+      headers: {
+        'content-type': 'application/json',
+        'x-ratelimit': '100',
+      },
+    });
+    expect(mockAxios).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'https://api.github.com/user/starred',
+      method: 'get',
+      headers: { Authorization: 'Bearer test-token' },
+      timeout: 30000,
+      proxy: false,
+    }));
+    expect(mockAxios.mock.calls[0][0].data).toBeUndefined();
   });
 
-  it('should forward POST request with JSON body', async () => {
+  it('should forward POST request with an object body', async () => {
     const requestBody = { model: 'gpt-4', messages: [{ role: 'user', content: 'hello' }] };
     const responseData = { choices: [{ message: { content: 'hi' } }] };
-    const headers = new Headers({ 'content-type': 'application/json' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve(responseData),
-      text: () => Promise.resolve(JSON.stringify(responseData)),
-    });
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, responseData, {
+      'content-type': 'application/json',
+    }));
 
     const result = await proxyRequest({
       url: 'https://api.openai.com/v1/chat/completions',
       method: 'POST',
-      headers: { 'Authorization': 'Bearer sk-test', 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Bearer sk-test', 'Content-Type': 'application/json' },
       body: requestBody,
     });
 
     expect(result.status).toBe(200);
     expect(result.data).toEqual(responseData);
-
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledOptions.method).toBe('POST');
-    expect(calledOptions.body).toBe(JSON.stringify(requestBody));
+    expect(mockAxios.mock.calls[0][0]).toMatchObject({
+      method: 'post',
+      data: requestBody,
+    });
   });
 
-  it('should forward POST request with string body', async () => {
+  it('should forward a string body and preserve text responses', async () => {
     const xmlBody = '<?xml version="1.0"?><propfind/>';
-    const headers = new Headers({ 'content-type': 'application/xml' });
-    mockFetch.mockResolvedValueOnce({
-      status: 207,
-      headers,
-      json: () => Promise.reject(new Error('not json')),
-      text: () => Promise.resolve('<multistatus/>'),
-    });
+    mockAxios.mockResolvedValueOnce(axiosResponse(207, '<multistatus/>', {
+      'content-type': 'application/xml',
+    }));
 
     const result = await proxyRequest({
       url: 'https://dav.example.com/remote.php/dav',
       method: 'PROPFIND',
       headers: { 'Content-Type': 'application/xml' },
       body: xmlBody,
+      preserveRawResponse: true,
     });
 
-    expect(result.status).toBe(207);
-    expect(result.data).toBe('<multistatus/>');
-
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledOptions.body).toBe(xmlBody);
+    expect(result).toMatchObject({ status: 207, data: '<multistatus/>' });
+    expect(mockAxios.mock.calls[0][0]).toMatchObject({
+      method: 'propfind',
+      data: xmlBody,
+      responseType: 'text',
+    });
   });
 
-  it('should auto-set Content-Type to application/json when body is object and no Content-Type header', async () => {
-    const headers = new Headers({ 'content-type': 'application/json' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve({ ok: true }),
-      text: () => Promise.resolve('{"ok":true}'),
-    });
+  it('should auto-set Content-Type for object bodies', async () => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, { ok: true }, {
+      'content-type': 'application/json',
+    }));
 
     await proxyRequest({
       url: 'https://example.com/api',
@@ -111,69 +112,44 @@ describe('proxyRequest', () => {
       body: { key: 'value' },
     });
 
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect((calledOptions.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect(mockAxios.mock.calls[0][0].headers).toMatchObject({
+      'Content-Type': 'application/json',
+    });
   });
 
-  it('should NOT attach body for GET requests', async () => {
-    const headers = new Headers({ 'content-type': 'application/json' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve([]),
-      text: () => Promise.resolve('[]'),
-    });
-
-    await proxyRequest({
-      url: 'https://api.github.com/repos',
-      method: 'GET',
-      body: { should: 'be-ignored' },
-    });
-
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledOptions.body).toBeUndefined();
-  });
-
-  it('should NOT attach body for HEAD requests', async () => {
-    const headers = new Headers({});
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve(null),
-      text: () => Promise.resolve(''),
-    });
+  it.each(['GET', 'HEAD'])('should not attach a body for %s requests', async (method) => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, {}, {
+      'content-type': 'application/json',
+    }));
 
     await proxyRequest({
       url: 'https://example.com/check',
-      method: 'HEAD',
-      body: 'ignored',
+      method,
+      body: { should: 'be-ignored' },
     });
 
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledOptions.body).toBeUndefined();
+    expect(mockAxios.mock.calls[0][0].data).toBeUndefined();
   });
 
-  it('should return text data when response is not JSON', async () => {
-    const headers = new Headers({ 'content-type': 'text/html' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.reject(new Error('not json')),
-      text: () => Promise.resolve('<html>hello</html>'),
-    });
+  it('should return text data when the response is not JSON', async () => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, '<html>hello</html>', {
+      'content-type': 'text/html',
+    }));
 
     const result = await proxyRequest({
       url: 'https://example.com/page',
       method: 'GET',
     });
 
-    expect(result.status).toBe(200);
-    expect(result.data).toBe('<html>hello</html>');
+    expect(result).toMatchObject({ status: 200, data: '<html>hello</html>' });
   });
 
-  it('should return 504 on timeout (AbortError)', async () => {
-    const abortError = new DOMException('The operation was aborted.', 'AbortError');
-    mockFetch.mockRejectedValueOnce(abortError);
+  it('should return 504 on Axios timeout errors', async () => {
+    mockAxios.mockRejectedValueOnce({
+      isAxiosError: true,
+      code: 'ECONNABORTED',
+      message: 'timeout of 100ms exceeded',
+    });
 
     const result = await proxyRequest({
       url: 'https://slow.example.com/api',
@@ -181,91 +157,69 @@ describe('proxyRequest', () => {
       timeout: 100,
     });
 
-    expect(result.status).toBe(504);
-    expect(result.data).toEqual({ error: 'Gateway Timeout', code: 'GATEWAY_TIMEOUT' });
-    expect(result.headers).toEqual({});
+    expect(result).toEqual({
+      status: 504,
+      headers: {},
+      data: { error: 'Gateway Timeout', code: 'GATEWAY_TIMEOUT' },
+    });
   });
 
-  it('should return 502 on network error', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+  it('should return 502 on ordinary network errors', async () => {
+    mockAxios.mockRejectedValueOnce(new Error('ECONNREFUSED'));
 
     const result = await proxyRequest({
       url: 'https://down.example.com/api',
       method: 'GET',
     });
 
-    expect(result.status).toBe(502);
-    expect(result.data).toEqual({
-      error: 'Bad Gateway',
-      code: 'BAD_GATEWAY',
-      details: 'ECONNREFUSED',
+    expect(result).toEqual({
+      status: 502,
+      headers: {},
+      data: {
+        error: 'Bad Gateway',
+        code: 'BAD_GATEWAY',
+        details: 'ECONNREFUSED',
+      },
     });
-    expect(result.headers).toEqual({});
   });
 
-  it('should pass abort signal to fetch', async () => {
-    const headers = new Headers({ 'content-type': 'application/json' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve({ ok: true }),
-      text: () => Promise.resolve('{"ok":true}'),
-    });
+  it('should pass custom and default timeout values to Axios', async () => {
+    mockAxios
+      .mockResolvedValueOnce(axiosResponse(200, {}))
+      .mockResolvedValueOnce(axiosResponse(200, {}));
 
     await proxyRequest({
-      url: 'https://example.com/api',
+      url: 'https://example.com/custom',
       method: 'GET',
       timeout: 5000,
     });
+    await proxyRequest({
+      url: 'https://example.com/default',
+      method: 'GET',
+    });
 
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledOptions.signal).toBeInstanceOf(AbortSignal);
+    expect(mockAxios.mock.calls[0][0].timeout).toBe(5000);
+    expect(mockAxios.mock.calls[1][0].timeout).toBe(30000);
   });
 
-  it('should handle upstream 4xx/5xx status codes transparently', async () => {
-    const headers = new Headers({ 'content-type': 'application/json' });
-    mockFetch.mockResolvedValueOnce({
-      status: 403,
-      headers,
-      json: () => Promise.resolve({ message: 'Forbidden' }),
-      text: () => Promise.resolve('{"message":"Forbidden"}'),
-    });
+  it('should pass upstream HTTP status codes through', async () => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(403, { message: 'Forbidden' }, {
+      'content-type': 'application/json',
+    }));
 
     const result = await proxyRequest({
       url: 'https://api.github.com/forbidden',
       method: 'GET',
     });
 
-    expect(result.status).toBe(403);
-    expect(result.data).toEqual({ message: 'Forbidden' });
+    expect(result).toMatchObject({
+      status: 403,
+      data: { message: 'Forbidden' },
+    });
   });
 
-  it('should use default timeout of 30000ms', async () => {
-    const headers = new Headers({ 'content-type': 'application/json' });
-    mockFetch.mockResolvedValueOnce({
-      status: 200,
-      headers,
-      json: () => Promise.resolve({}),
-      text: () => Promise.resolve('{}'),
-    });
-
-    // Just verify it doesn't throw — the default timeout is internal
-    const result = await proxyRequest({
-      url: 'https://example.com/api',
-      method: 'GET',
-    });
-
-    expect(result.status).toBe(200);
-  });
-
-  it('should handle PUT method with body for WebDAV', async () => {
-    const headers = new Headers({ 'content-type': 'text/plain' });
-    mockFetch.mockResolvedValueOnce({
-      status: 201,
-      headers,
-      json: () => Promise.reject(new Error('not json')),
-      text: () => Promise.resolve(''),
-    });
+  it('should handle PUT requests for WebDAV', async () => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(201, ''));
 
     const result = await proxyRequest({
       url: 'https://dav.example.com/remote.php/dav/backup.json',
@@ -275,9 +229,20 @@ describe('proxyRequest', () => {
     });
 
     expect(result.status).toBe(201);
+    expect(mockAxios.mock.calls[0][0]).toMatchObject({
+      method: 'put',
+      data: '{"repos":[]}',
+    });
+  });
 
-    const [, calledOptions] = mockFetch.mock.calls[0];
-    expect(calledOptions.method).toBe('PUT');
-    expect(calledOptions.body).toBe('{"repos":[]}');
+  it('should explicitly disable environment proxies when no proxy is configured', async () => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, {}));
+
+    await proxyRequest({
+      url: 'https://example.com/api',
+      method: 'GET',
+    });
+
+    expect(mockAxios.mock.calls[0][0].proxy).toBe(false);
   });
 });

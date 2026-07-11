@@ -169,17 +169,11 @@ describe('MarkdownRenderer', () => {
   });
 
   describe('Code Blocks', () => {
-    it('should render code blocks without line numbers', () => {
+    it('should show line numbers for code blocks with more than 3 lines', () => {
       const content = '```javascript\nline1\nline2\nline3\nline4\n```';
       const { container } = render(<MarkdownRenderer content={content} />);
-      const code = container.querySelector('code');
       const lineNumbers = container.querySelectorAll('.text-gray-400');
-      const hasLineNumbers = Array.from(lineNumbers).some(el =>
-        ['1', '2', '3', '4'].includes(el.textContent?.trim() || '')
-      );
-
-      expect(code).toHaveTextContent('line1');
-      expect(hasLineNumbers).toBe(false);
+      expect(lineNumbers.length).toBeGreaterThan(0);
     });
 
     it('should not show line numbers for code blocks with 3 or fewer lines', () => {

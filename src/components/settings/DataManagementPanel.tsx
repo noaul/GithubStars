@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { indexedDBStorage } from '../../services/indexedDbStorage';
+import { IncludeKeysToggle } from './IncludeKeysToggle';
 import type { 
   Repository, 
   Release, 
@@ -34,8 +35,15 @@ import type {
   DiscoveryRepo,
   SubscriptionRepo,
   SubscriptionChannel,
-  SearchFilters 
+  SearchFilters,
+  ProxyConfig,
+  RpcDownloadConfig,
+  ReleaseSourceSettings
 } from '../../types';
+import {
+  mergeReleaseSourceSettings,
+  normalizeReleaseSourceSettings,
+} from '../../utils/releaseSources';
 
 interface DataManagementPanelProps {
   t: (zh: string, en: string) => string;
@@ -87,6 +95,7 @@ interface ExportData {
     subscriptionLastRefresh?: Record<string, string | null>;
     subscriptionChannels?: SubscriptionChannel[];
     releaseSubscriptions?: number[];
+    releaseSourceSettings?: ReleaseSourceSettings;
     readReleases?: number[];
     searchFilters?: SearchFilters;
     hiddenDefaultCategoryIds?: string[];
@@ -99,6 +108,10 @@ interface ExportData {
     releaseSelectedFilters?: string[];
     releaseSearchQuery?: string;
     releaseExpandedRepositories?: number[];
+    proxyConfig?: ProxyConfig;
+    rpcDownloadConfig?: RpcDownloadConfig;
+    backendApiSecret?: string | null;
+    includeKeysInBackup?: boolean;
   };
 }
 
@@ -114,6 +127,22 @@ interface DataCleanupSuggestion {
   bgColor: string;
 }
 
+const MASKED_SECRET = '***';
+
+const isRealSecret = (value: unknown): value is string => (
+  typeof value === 'string' && value.length > 0 && value !== MASKED_SECRET
+);
+
+const hasMaskedSecrets = (data: ExportData['data']): boolean => {
+  return !!(
+    data.aiConfigs?.some(config => config.apiKey === MASKED_SECRET) ||
+    data.webdavConfigs?.some(config => config.password === MASKED_SECRET) ||
+    data.proxyConfig?.password === MASKED_SECRET ||
+    data.rpcDownloadConfig?.secret === MASKED_SECRET ||
+    data.backendApiSecret === MASKED_SECRET
+  );
+};
+
 export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) => {
   const {
     user,
@@ -128,10 +157,12 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
     discoveryRepos,
     subscriptionRepos,
     releaseSubscriptions,
+    releaseSourceSettings,
     readReleases,
     language,
     setRepositories,
     setReleases,
+    setBackendApiSecret,
   } = useAppStore();
 
   const [confirmation, setConfirmation] = useState<DeleteConfirmation>({
@@ -328,7 +359,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
     }
   };
 
-  const deleteDiscoveryData = async () => {
+  const deleteDiscoveryData = useCallback(async () => {
     try {
       const emptyDiscoveryRepos = {
         'trending': [],
@@ -337,7 +368,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
         'topic': [],
         'search': []
       } as Record<string, DiscoveryRepo[]>;
-      useAppStore.setState({ 
+      useAppStore.setState({
         discoveryRepos: emptyDiscoveryRepos,
         discoveryLastRefresh: {
           'trending': null,
@@ -358,7 +389,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
       showError(t('删除失败，请重试', 'Delete failed, please try again'));
       throw error;
     }
-  };
+  }, [addLog, showSuccess, showError, t]);
 
   const deleteSubscriptionData = async () => {
     try {
@@ -385,8 +416,9 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
 
   const deleteReleaseSubscriptions = async () => {
     try {
-      useAppStore.setState({ 
+      useAppStore.setState({
         releaseSubscriptions: new Set<number>(),
+        releaseSourceSettings: normalizeReleaseSourceSettings(null),
         readReleases: new Set<number>()
       });
       addLog(t('删除 Release 订阅与已读', 'Delete release subscriptions & read'), true);
@@ -436,11 +468,13 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
     setIsExporting(true);
     try {
       const store = useAppStore.getState();
+      const includeKeys = store.includeKeysInBackup;
+
       const exportDataObj: ExportData = {
         version: '1.0',
         exportDate: new Date().toISOString(),
         appVersion: '0.4.0',
-        data: {}
+        data: { includeKeysInBackup: includeKeys }
       };
 
       if (selectedTypes.includes('repositories')) {
@@ -450,10 +484,14 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
         exportDataObj.data.releases = store.releases;
       }
       if (selectedTypes.includes('aiConfigs')) {
-        exportDataObj.data.aiConfigs = store.aiConfigs;
+        exportDataObj.data.aiConfigs = includeKeys
+          ? store.aiConfigs
+          : store.aiConfigs.map(cfg => ({ ...cfg, apiKey: cfg.apiKey ? MASKED_SECRET : '' }));
       }
       if (selectedTypes.includes('webdavConfigs')) {
-        exportDataObj.data.webdavConfigs = store.webdavConfigs;
+        exportDataObj.data.webdavConfigs = includeKeys
+          ? store.webdavConfigs
+          : store.webdavConfigs.map(cfg => ({ ...cfg, password: cfg.password ? MASKED_SECRET : '' }));
       }
       if (selectedTypes.includes('customCategories')) {
         exportDataObj.data.customCategories = store.customCategories;
@@ -477,6 +515,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
       }
       if (selectedTypes.includes('releaseSubscriptions')) {
         exportDataObj.data.releaseSubscriptions = Array.from(store.releaseSubscriptions);
+        exportDataObj.data.releaseSourceSettings = store.releaseSourceSettings;
         exportDataObj.data.readReleases = Array.from(store.readReleases);
       }
       if (selectedTypes.includes('searchFilters')) {
@@ -490,6 +529,21 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
         exportDataObj.data.releaseSelectedFilters = store.releaseSelectedFilters;
         exportDataObj.data.releaseSearchQuery = store.releaseSearchQuery;
         exportDataObj.data.releaseExpandedRepositories = Array.from(store.releaseExpandedRepositories);
+      }
+
+      // Export special configs (proxy, RPC, backend secret) only when uiSettings is selected
+      if (selectedTypes.includes('uiSettings')) {
+        exportDataObj.data.proxyConfig = includeKeys
+          ? store.proxyConfig
+          : { ...store.proxyConfig, password: store.proxyConfig.password ? MASKED_SECRET : '' };
+
+        exportDataObj.data.rpcDownloadConfig = includeKeys
+          ? store.rpcDownloadConfig
+          : { ...store.rpcDownloadConfig, secret: store.rpcDownloadConfig.secret ? MASKED_SECRET : '' };
+
+        exportDataObj.data.backendApiSecret = includeKeys
+          ? store.backendApiSecret
+          : (store.backendApiSecret ? MASKED_SECRET : null);
       }
 
       const blob = new Blob([JSON.stringify(exportDataObj, null, 2)], { type: 'application/json' });
@@ -543,6 +597,8 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
     try {
       const store = useAppStore.getState();
       const importedData = importPreview.data.data;
+      // Legacy compatibility: treat missing flag as true (older exports contained keys)
+      const wasIncluded = importedData.includeKeysInBackup ?? true;
 
       if (mode === 'replace') {
         if (selectedTypes.includes('repositories') && importedData.repositories) {
@@ -552,10 +608,18 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
           store.setReleases(importedData.releases);
         }
         if (selectedTypes.includes('aiConfigs') && importedData.aiConfigs) {
-          store.setAIConfigs(importedData.aiConfigs);
+          const restoredConfigs = importedData.aiConfigs.map(cfg => ({
+            ...cfg,
+            apiKey: wasIncluded && isRealSecret(cfg.apiKey) ? cfg.apiKey : store.aiConfigs.find(c => c.id === cfg.id)?.apiKey || ''
+          }));
+          store.setAIConfigs(restoredConfigs);
         }
         if (selectedTypes.includes('webdavConfigs') && importedData.webdavConfigs) {
-          store.setWebDAVConfigs(importedData.webdavConfigs);
+          const restoredConfigs = importedData.webdavConfigs.map(cfg => ({
+            ...cfg,
+            password: wasIncluded && isRealSecret(cfg.password) ? cfg.password : store.webdavConfigs.find(c => c.id === cfg.id)?.password || ''
+          }));
+          store.setWebDAVConfigs(restoredConfigs);
         }
         if (selectedTypes.includes('customCategories')) {
           if (importedData.customCategories) {
@@ -600,12 +664,9 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
           }
         }
         if (selectedTypes.includes('releaseSubscriptions')) {
-          if (importedData.releaseSubscriptions) {
-            useAppStore.setState({ releaseSubscriptions: new Set(importedData.releaseSubscriptions) });
-          }
-          if (importedData.readReleases) {
-            useAppStore.setState({ readReleases: new Set(importedData.readReleases) });
-          }
+          useAppStore.setState({ releaseSubscriptions: new Set(importedData.releaseSubscriptions || []) });
+          store.setReleaseSourceSettings(normalizeReleaseSourceSettings(importedData.releaseSourceSettings || null));
+          useAppStore.setState({ readReleases: new Set(importedData.readReleases || []) });
         }
         if (selectedTypes.includes('searchFilters') && importedData.searchFilters) {
           useAppStore.setState({ searchFilters: importedData.searchFilters });
@@ -633,6 +694,31 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
             useAppStore.setState({ releaseExpandedRepositories: new Set(importedData.releaseExpandedRepositories) });
           }
         }
+
+        // Import special configs (proxy, RPC, backend secret) only if they exist in backup
+        if (importedData.proxyConfig) {
+          const restoredProxy = {
+            ...importedData.proxyConfig,
+            password: wasIncluded && isRealSecret(importedData.proxyConfig.password)
+              ? importedData.proxyConfig.password
+              : store.proxyConfig.password
+          };
+          useAppStore.setState({ proxyConfig: restoredProxy });
+        }
+
+        if (importedData.rpcDownloadConfig) {
+          const restoredRpc = {
+            ...importedData.rpcDownloadConfig,
+            secret: wasIncluded && isRealSecret(importedData.rpcDownloadConfig.secret)
+              ? importedData.rpcDownloadConfig.secret
+              : store.rpcDownloadConfig.secret
+          };
+          useAppStore.setState({ rpcDownloadConfig: restoredRpc });
+        }
+
+        if (wasIncluded && importedData.backendApiSecret !== undefined && isRealSecret(importedData.backendApiSecret)) {
+          setBackendApiSecret(importedData.backendApiSecret);
+        }
       } else {
         if (selectedTypes.includes('repositories') && importedData.repositories) {
           const existingIds = new Set(store.repositories.map(r => r.id));
@@ -646,12 +732,22 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
         }
         if (selectedTypes.includes('aiConfigs') && importedData.aiConfigs) {
           const existingIds = new Set(store.aiConfigs.map(c => c.id));
-          const newConfigs = importedData.aiConfigs.filter(c => !existingIds.has(c.id));
+          const newConfigs = importedData.aiConfigs
+            .filter(c => !existingIds.has(c.id))
+            .map(cfg => ({
+              ...cfg,
+              apiKey: wasIncluded && isRealSecret(cfg.apiKey) ? cfg.apiKey : ''
+            }));
           store.setAIConfigs([...store.aiConfigs, ...newConfigs]);
         }
         if (selectedTypes.includes('webdavConfigs') && importedData.webdavConfigs) {
           const existingIds = new Set(store.webdavConfigs.map(c => c.id));
-          const newConfigs = importedData.webdavConfigs.filter(c => !existingIds.has(c.id));
+          const newConfigs = importedData.webdavConfigs
+            .filter(c => !existingIds.has(c.id))
+            .map(cfg => ({
+              ...cfg,
+              password: wasIncluded && isRealSecret(cfg.password) ? cfg.password : ''
+            }));
           store.setWebDAVConfigs([...store.webdavConfigs, ...newConfigs]);
         }
         if (selectedTypes.includes('customCategories') && importedData.customCategories) {
@@ -666,15 +762,32 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
           const newFilters = importedData.assetFilters.filter(f => !existingIds.has(f.id));
           useAppStore.setState({ assetFilters: [...store.assetFilters, ...newFilters] });
         }
-        if (selectedTypes.includes('releaseSubscriptions') && importedData.releaseSubscriptions) {
-          const existingSubs = store.releaseSubscriptions;
-          const newSubs = new Set([...Array.from(existingSubs), ...importedData.releaseSubscriptions]);
-          useAppStore.setState({ releaseSubscriptions: newSubs });
+        if (selectedTypes.includes('releaseSubscriptions')) {
+          if (importedData.releaseSubscriptions) {
+            const existingSubs = store.releaseSubscriptions;
+            const newSubs = new Set([...Array.from(existingSubs), ...importedData.releaseSubscriptions]);
+            useAppStore.setState({ releaseSubscriptions: newSubs });
+          }
+          if (importedData.releaseSourceSettings) {
+            store.setReleaseSourceSettings(mergeReleaseSourceSettings(
+              store.releaseSourceSettings,
+              normalizeReleaseSourceSettings(importedData.releaseSourceSettings)
+            ));
+          }
         }
       }
 
+      // 如果导入的数据包含屏蔽的密钥，提示用户
+      if (hasMaskedSecrets(importedData)) {
+        showSuccess(t(
+          '数据导入成功。部分密钥已屏蔽，请在相应配置中重新输入。',
+          'Data imported successfully. Some secrets were masked, please re-enter them in the respective configurations.'
+        ));
+      } else {
+        showSuccess(t('数据导入成功', 'Data imported successfully'));
+      }
+
       addLog(t('导入数据', 'Import data'), true);
-      showSuccess(t('数据导入成功', 'Data imported successfully'));
       setImportPreview({ data: null, isOpen: false, fileName: '' });
     } catch (error) {
       addLog(t('导入数据', 'Import data'), false, String(error));
@@ -682,7 +795,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
     } finally {
       setIsImporting(false);
     }
-  }, [importPreview, addLog, showSuccess, showError, t]);
+  }, [importPreview, addLog, showSuccess, showError, t, setBackendApiSecret]);
 
   const cleanupSuggestions = useMemo<DataCleanupSuggestion[]>(() => {
     const suggestions: DataCleanupSuggestion[] = [];
@@ -736,15 +849,21 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
       });
     }
 
-    const oldReadReleases = readReleases.size;
-    if (oldReadReleases > 50) {
+    const releaseIds = new Set(releases.map(r => r.id));
+    let staleReadReleases = 0;
+    for (const id of readReleases) {
+      if (!releaseIds.has(id)) {
+        staleReadReleases++;
+      }
+    }
+    if (staleReadReleases > 0) {
       suggestions.push({
         key: 'readReleases',
         label: '已读Release标记',
         labelEn: 'Read Release Marks',
-        description: '已读Release的标记记录',
-        descriptionEn: 'Records of read releases',
-        count: oldReadReleases,
+        description: '已不存在的Release的已读标记，可安全清理',
+        descriptionEn: 'Read markers for releases that no longer exist, safe to clean',
+        count: staleReadReleases,
         icon: <Eye className="w-4 h-4" />,
         color: 'text-gray-700 dark:text-text-secondary',
         bgColor: 'bg-light-surface dark:bg-white/[0.04]'
@@ -760,18 +879,33 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
         case 'oldReleases': {
           const now = Date.now();
           const ninetyDaysAgo = now - 90 * 24 * 60 * 60 * 1000;
-          const filteredReleases = releases.filter(r => 
+          const filteredReleases = releases.filter(r =>
             new Date(r.published_at).getTime() >= ninetyDaysAgo
           );
-          setReleases(filteredReleases);
+          const remainingIds = new Set(filteredReleases.map(r => r.id));
+          const cleanedReadReleases = new Set<number>();
+          for (const id of readReleases) {
+            if (remainingIds.has(id)) {
+              cleanedReadReleases.add(id);
+            }
+          }
+          useAppStore.setState({ releases: filteredReleases, readReleases: cleanedReadReleases });
           break;
         }
         case 'discoveryCache':
           await deleteDiscoveryData();
           return;
-        case 'readReleases':
-          useAppStore.setState({ readReleases: new Set<number>() });
+        case 'readReleases': {
+          const validReleaseIds = new Set(releases.map(r => r.id));
+          const cleanedReadReleases = new Set<number>();
+          for (const id of readReleases) {
+            if (validReleaseIds.has(id)) {
+              cleanedReadReleases.add(id);
+            }
+          }
+          useAppStore.setState({ readReleases: cleanedReadReleases });
           break;
+        }
         case 'unanalyzedRepos':
           showSuccess(t('未分析仓库无法直接清理，请通过 AI 分析功能处理', 'Unanalyzed repos cannot be cleaned directly. Use AI analysis to process them.'));
           return;
@@ -782,7 +916,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
       addLog(t('清理数据', 'Cleanup data'), false, String(error));
       showError(t('清理失败，请重试', 'Cleanup failed, please try again'));
     }
-  }, [releases, setReleases, deleteDiscoveryData, addLog, showSuccess, showError, t]);
+  }, [releases, readReleases, deleteDiscoveryData, addLog, showSuccess, showError, t]);
 
   const deleteAllData = async () => {
     try {
@@ -1117,9 +1251,9 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
     {
       key: 'releaseSubscriptions',
       label: t('Release 订阅与已读', 'Release Subscriptions & Read'),
-      description: t('已订阅 Release 的仓库列表和已读标记。删除后 Release 时间线将不显示订阅状态和已读标记。',
-        'Subscribed repo list and read marks for releases. Subscription status and read marks lost after deletion.'),
-      count: releaseSubscriptions.size,
+      description: t('已订阅 Release 的仓库列表、来源设置和已读标记。删除后 Release 时间线将不显示订阅状态和已读标记。',
+        'Subscribed repo list, source settings, and read marks for releases. Subscription status and read marks lost after deletion.'),
+      count: releaseSubscriptions.size + releaseSourceSettings.watchCustomReleaseRepos.length + releaseSourceSettings.customReleaseRepos.length,
       icon: <Eye className="w-5 h-5" />,
       color: 'text-gray-700 dark:text-text-secondary',
       bgColor: 'bg-gray-100 dark:bg-white/[0.04]',
@@ -1190,6 +1324,12 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
           <HardDrive className="w-5 h-5 mr-2 text-gray-700 dark:text-text-secondary" />
           {t('数据导出与导入', 'Data Export & Import')}
         </h3>
+
+        {/* Include Keys Toggle - Independent Container */}
+        <div className="mb-4 p-6 bg-white dark:bg-panel-dark rounded-lg border border-black/[0.06] dark:border-white/[0.04]">
+          <IncludeKeysToggle t={t} />
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {/* Export */}
           <div className="bg-white dark:bg-panel-dark rounded-lg border border-black/[0.06] dark:border-white/[0.04] p-4">
@@ -1202,6 +1342,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
                 <p className="text-sm text-gray-500 dark:text-text-tertiary">{t('将数据导出为JSON文件', 'Export data to JSON file')}</p>
               </div>
             </div>
+
             <div className="space-y-2 mb-4">
               {[
                 { key: 'repositories', label: t('仓库数据', 'Repositories') },
@@ -1597,6 +1738,19 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({ t }) =
                   )}
                 </div>
               </div>
+
+              {/* Warning for masked secrets */}
+              {hasMaskedSecrets(importPreview.data.data) && (
+                <div className="flex items-start space-x-3 text-yellow-700 dark:text-yellow-500 bg-yellow-50 dark:bg-yellow-900/20 p-4 rounded-lg border border-yellow-200 dark:border-yellow-800">
+                  <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+                  <p className="text-sm">
+                    {t(
+                      '警告：此备份中的部分密钥已被屏蔽。导入后请在相应配置中重新输入密钥。',
+                      'Warning: Some secrets in this backup are masked. Please re-enter them in the respective configurations after import.'
+                    )}
+                  </p>
+                </div>
+              )}
 
               <div className="flex space-x-3 pt-4">
                 <button

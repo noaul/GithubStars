@@ -5,3 +5,7 @@ export { BackendPanel } from './BackendPanel';
 export { CategoryPanel } from './CategoryPanel';
 export { GeneralPanel } from './GeneralPanel';
 export { DataManagementPanel } from './DataManagementPanel';
+export { NetworkPanel } from './NetworkPanel';
+export { DiagnosticLogsPanel } from './DiagnosticLogsPanel';
+export { MenuManagementPanel } from './MenuManagementPanel';
+export { VectorSearchSettings } from './VectorSearchSettings';

@@ -2,19 +2,28 @@ import { create } from 'zustand';
 import { persist, PersistStorage, StorageValue } from 'zustand/middleware';
 import {
   AppState,
+  Gist,
+  GistCategoryId,
+  GistSearchFilters,
   Repository,
   Release,
   ForkRepo,
-  AIConfig, 
-  WebDAVConfig, 
-  SearchFilters, 
-  GitHubUser, 
-  Category, 
-  AssetFilter, 
-  UpdateNotification, 
-  AnalysisProgress, 
-  DiscoveryChannel, 
-  DiscoveryChannelId, 
+  AIConfig,
+  WebDAVConfig,
+  EmbeddingConfig,
+  VectorSearchConfig,
+  VectorSearchStatus,
+  VectorIndexingState,
+  ProxyConfig,
+  RpcDownloadConfig,
+  SearchFilters,
+  GitHubUser,
+  Category,
+  AssetFilter,
+  UpdateNotification,
+  AnalysisProgress,
+  DiscoveryChannel,
+  DiscoveryChannelId,
   DiscoveryRepo,
   DiscoveryPlatform,
   ProgrammingLanguage,
@@ -23,16 +32,142 @@ import {
   TrendingTimeRange,
   TopicCategory,
   SubscriptionChannel,
-  defaultSubscriptionChannels
+  CustomReleaseRepository,
+  ReleaseSourceId,
+  ReleaseSourceSettings,
+  defaultSubscriptionChannels,
+  defaultReleaseSourceSettings,
+  HeaderMenuId,
+  HeaderMenuItem,
+  defaultHeaderMenuConfig,
 } from '../types';
-import { indexedDBStorage, safeLocalStorageSet, canUseIndexedDB, idbSet } from '../services/indexedDbStorage';
+import { indexedDBStorage } from '../services/indexedDbStorage';
+import { EMBEDDING_FORMAT_VERSION } from '../services/vectorSearchService';
+import {
+  WATCH_CUSTOM_RELEASE_SOURCE_ID,
+  normalizeReleaseSourceSettings,
+  normalizeRepoKey,
+} from '../utils/releaseSources';
+import { logger } from '../services/logger';
+import { PRESET_FILTERS } from '../constants/presetFilters';
 import {
   mergeRepositoryAnalysisSnapshotsSync,
   saveRepositoryAnalysisSnapshot,
 } from '../services/repositoryAnalysisStorage';
-import { PRESET_FILTERS } from '../constants/presetFilters';
 
 const BACKEND_SECRET_SESSION_KEY = 'github-stars-manager-backend-secret';
+
+/** Menu IDs that must always remain visible — enforced at store level */
+const REQUIRED_HEADER_MENU_IDS: ReadonlySet<HeaderMenuId> = new Set(['repositories', 'settings']);
+
+const scheduleIdleTask = (callback: () => void): number => {
+  if (typeof window === 'undefined') {
+    return setTimeout(callback, 0) as unknown as number;
+  }
+
+  if ('requestIdleCallback' in window) {
+    return window.requestIdleCallback(callback, { timeout: 3000 });
+  }
+
+  return globalThis.setTimeout(callback, 0) as unknown as number;
+};
+
+const cancelIdleTask = (id: number): void => {
+  if (typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+    window.cancelIdleCallback(id);
+    return;
+  }
+
+  clearTimeout(id);
+};
+
+let persistTimeoutId: ReturnType<typeof setTimeout> | null = null;
+let persistIdleTaskId: number | null = null;
+let latestPersistName: string | null = null;
+let latestPersistValue: StorageValue<unknown> | null = null;
+let persistWriteVersion = 0;
+let persistFlushListenersRegistered = false;
+
+const cancelPendingPersistTasks = (): void => {
+  if (persistTimeoutId) {
+    clearTimeout(persistTimeoutId);
+    persistTimeoutId = null;
+  }
+
+  if (persistIdleTaskId !== null) {
+    cancelIdleTask(persistIdleTaskId);
+    persistIdleTaskId = null;
+  }
+};
+
+const writePersistSnapshot = (
+  name: string,
+  value: StorageValue<unknown>,
+  version: number,
+  source: 'idle' | 'flush'
+): void => {
+  if (latestPersistValue === null || latestPersistName !== name || persistWriteVersion !== version) {
+    return;
+  }
+
+  const startedAt = performance.now();
+  try {
+    const str = JSON.stringify(value);
+    const stringifyMs = Math.round(performance.now() - startedAt);
+    const writeStartedAt = performance.now();
+    void Promise.resolve(indexedDBStorage.setItem(name, str))
+      .then(() => {
+        const writeMs = Math.round(performance.now() - writeStartedAt);
+        if (writeMs > 50) {
+          logger.warn('store.persist', 'Large state IndexedDB write completed', {
+            source,
+            writeMs,
+            bytes: str.length,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        const writeMs = Math.round(performance.now() - writeStartedAt);
+        logger.errorFromError('store.persist', 'IndexedDB write failed', error, {
+          source,
+          writeMs,
+          bytes: str.length,
+        });
+      });
+    if (stringifyMs > 50) {
+      logger.warn('store.persist', 'Large state stringify completed', {
+        source,
+        stringifyMs,
+        bytes: str.length,
+      });
+    }
+  } catch (e) {
+    logger.errorFromError('store.persist', 'Failed to stringify state for persistence', e);
+  }
+};
+
+const flushPendingPersistSnapshot = (): void => {
+  if (latestPersistName === null || latestPersistValue === null) return;
+
+  cancelPendingPersistTasks();
+  writePersistSnapshot(latestPersistName, latestPersistValue, persistWriteVersion, 'flush');
+};
+
+const registerPersistFlushListeners = (): void => {
+  if (persistFlushListenersRegistered || typeof window === 'undefined') return;
+  persistFlushListenersRegistered = true;
+
+  window.addEventListener('pagehide', flushPendingPersistSnapshot);
+  window.addEventListener('beforeunload', flushPendingPersistSnapshot);
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingPersistSnapshot();
+      }
+    });
+  }
+};
 
 // Create a debounced storage to avoid frequent JSON.stringify calls on large state objects
 // which causes V8 JIT assertion failures (EXC_BREAKPOINT) on macOS ARM64.
@@ -46,51 +181,30 @@ const debouncedPersistStorage: PersistStorage<unknown> = {
       return null;
     }
   },
-  setItem: (() => {
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    let pendingName: string | null = null;
-    let latestValue: StorageValue<unknown> | null = null;
+  setItem: (name: string, value: StorageValue<unknown>) => {
+    registerPersistFlushListeners();
+    latestPersistName = name;
+    latestPersistValue = value;
+    persistWriteVersion++;
+    const scheduledVersion = persistWriteVersion;
 
-    const flush = () => {
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-      if (pendingName && latestValue) {
-        try {
-          const str = JSON.stringify(latestValue);
-          if (canUseIndexedDB()) {
-            idbSet(pendingName, str).catch(() => {});
-          }
-          safeLocalStorageSet(pendingName, str);
-        } catch (e) {
-          console.error('Failed to stringify state for persistence', e);
-        }
-      }
-    };
-
-    // Flush pending writes immediately before page unloads
-    if (typeof window !== 'undefined') {
-      window.addEventListener('beforeunload', flush);
-    }
-
-    return (name: string, value: StorageValue<unknown>) => {
-      pendingName = name;
-      latestValue = value;
-      if (timeoutId) clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        try {
-          const str = JSON.stringify(latestValue);
-          indexedDBStorage.setItem(name, str);
-        } catch (e) {
-          console.error('Failed to stringify state for persistence', e);
-        }
-        timeoutId = null;
-      }, 1000);
-    };
-  })(),
+    cancelPendingPersistTasks();
+    persistTimeoutId = setTimeout(() => {
+      persistTimeoutId = null;
+      persistIdleTaskId = scheduleIdleTask(() => {
+        persistIdleTaskId = null;
+        writePersistSnapshot(name, value, scheduledVersion, 'idle');
+      });
+    }, 1000);
+  },
   removeItem: (name) => {
-    indexedDBStorage.removeItem(name);
+    latestPersistName = null;
+    latestPersistValue = null;
+    persistWriteVersion++;
+    cancelPendingPersistTasks();
+    void Promise.resolve(indexedDBStorage.removeItem(name)).catch((error: unknown) => {
+      logger.errorFromError('store.persist', 'Failed to remove persisted state snapshot', error);
+    });
   }
 };
 
@@ -108,6 +222,64 @@ const writeSessionBackendSecret = (secret: string | null): void => {
   }
 };
 
+const areRepositoryRecordsEqual = (a: Repository, b: Repository): boolean => {
+  if (a === b) return true;
+
+  const keys = new Set<keyof Repository>([
+    ...(Object.keys(a) as Array<keyof Repository>),
+    ...(Object.keys(b) as Array<keyof Repository>),
+  ]);
+
+  for (const key of keys) {
+    if (!Object.is(a[key], b[key])) {
+      return false;
+    }
+  }
+
+  return true;
+};
+
+const replaceRepositoryInList = (
+  repositories: Repository[],
+  repo: Repository
+): { repositories: Repository[]; changed: boolean; found: boolean } => {
+  const index = repositories.findIndex((item) => item.id === repo.id);
+  if (index === -1) {
+    return { repositories, changed: false, found: false };
+  }
+
+  if (areRepositoryRecordsEqual(repositories[index], repo)) {
+    return { repositories, changed: false, found: true };
+  }
+
+  const nextRepositories = repositories.slice();
+  nextRepositories[index] = repo;
+  return { repositories: nextRepositories, changed: true, found: true };
+};
+
+const areGistRecordsEqual = (a: Gist, b: Gist): boolean => {
+  if (a === b) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+};
+
+const replaceGistInList = (
+  gists: Gist[],
+  gist: Gist
+): { gists: Gist[]; changed: boolean; found: boolean } => {
+  const index = gists.findIndex((item) => item.id === gist.id);
+  if (index === -1) {
+    return { gists, changed: false, found: false };
+  }
+
+  if (areGistRecordsEqual(gists[index], gist)) {
+    return { gists, changed: false, found: true };
+  }
+
+  const nextGists = gists.slice();
+  nextGists[index] = gist;
+  return { gists: nextGists, changed: true, found: true };
+};
+
 interface AppActions {
   // Auth actions
   setUser: (user: GitHubUser | null) => void;
@@ -117,11 +289,24 @@ interface AppActions {
   // Repository actions
   setRepositories: (repos: Repository[]) => void;
   updateRepository: (repo: Repository) => void;
+  /** 批量更新多个仓库的指定字段，保留当前过滤的 searchResults 不被重置 */
+  updateRepositoriesMetadata: (updates: { id: number; patch: Partial<Repository> }[]) => void;
   addRepository: (repo: Repository) => void;
   setLoading: (loading: boolean) => void;
+  setSyncingStars: (syncing: boolean) => void;
   setLastSync: (timestamp: string) => void;
   deleteRepository: (repoId: number) => void;
   setAnalyzingRepository: (repoId: number, isAnalyzing: boolean) => void;
+
+  // Gist actions
+  setGists: (gists: Gist[]) => void;
+  setStarredGists: (gists: Gist[]) => void;
+  updateGist: (gist: Gist) => void;
+  deleteGist: (gistId: string) => void;
+  setGistSearchFilters: (filters: Partial<GistSearchFilters>) => void;
+  setGistSearchResults: (results: Gist[]) => void;
+  setSelectedGistCategory: (category: GistCategoryId) => void;
+  setAnalyzingGist: (gistId: string, isAnalyzing: boolean) => void;
   
   // AI actions
   addAIConfig: (config: AIConfig) => void;
@@ -137,6 +322,18 @@ interface AppActions {
   setActiveWebDAVConfig: (id: string | null) => void;
   setWebDAVConfigs: (configs: WebDAVConfig[]) => void;
   setLastBackup: (timestamp: string) => void;
+
+  // Embedding actions
+  addEmbeddingConfig: (config: EmbeddingConfig) => void;
+  updateEmbeddingConfig: (id: string, updates: Partial<EmbeddingConfig>) => void;
+  deleteEmbeddingConfig: (id: string) => void;
+  setActiveEmbeddingConfig: (id: string | null) => void;
+  setEmbeddingConfigs: (configs: EmbeddingConfig[]) => void;
+
+  // Vector Search actions
+  setVectorSearchConfig: (config: Partial<VectorSearchConfig>) => void;
+  setVectorSearchStatus: (status: VectorSearchStatus | undefined) => void;
+  setVectorIndexingState: (state: Partial<VectorIndexingState>) => void;
   
   // Search actions
   setSearchFilters: (filters: Partial<SearchFilters>) => void;
@@ -148,8 +345,16 @@ interface AppActions {
   toggleReleaseSubscription: (repoId: number) => void;
   batchUnsubscribeReleases: (repoIds: number[]) => void;
   removeReleasesByRepoId: (repoId: number) => void;
+  removeReleasesByRepoFullName: (fullName: string) => void;
   markReleaseAsRead: (releaseId: number) => void;
   markAllReleasesAsRead: () => void;
+  setReleaseSourceSettings: (settings: ReleaseSourceSettings) => void;
+  setReleaseEnabledSources: (sourceIds: ReleaseSourceId[]) => void;
+  toggleReleaseSource: (sourceId: ReleaseSourceId) => void;
+  setReleaseSourceRepositories: (sourceId: ReleaseSourceId, repos: CustomReleaseRepository[]) => void;
+  addReleaseSourceRepository: (sourceId: ReleaseSourceId, repo: CustomReleaseRepository) => void;
+  removeReleaseSourceRepository: (sourceId: ReleaseSourceId, fullName: string) => void;
+  updateReleaseSourceRepository: (sourceId: ReleaseSourceId, fullName: string, updates: Partial<CustomReleaseRepository>) => void;
 
   // Fork actions
   setForks: (forks: ForkRepo[]) => void;
@@ -179,11 +384,12 @@ interface AppActions {
   
   // UI actions
   setTheme: (theme: 'light' | 'dark') => void;
-  setCurrentView: (view: 'repositories' | 'releases' | 'forks' | 'settings' | 'subscription') => void;
+  setCurrentView: (view: 'repositories' | 'gists' | 'releases' | 'forks' | 'settings' | 'subscription') => void;
   setSelectedCategory: (category: string) => void;
   setLanguage: (language: 'zh' | 'en') => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setReadmeModalOpen: (open: boolean) => void;
+  setHeaderMenuConfig: (config: HeaderMenuItem[]) => void;
 
   // Hydration state
   setHasHydrated: (hydrated: boolean) => void;
@@ -198,8 +404,16 @@ interface AppActions {
   // Backend actions
   setBackendApiSecret: (secret: string | null) => void;
 
+  // Proxy actions
+  setProxyConfig: (updates: Partial<ProxyConfig>) => void;
+
+  // RPC Download actions
+  setRpcDownloadConfig: (updates: Partial<RpcDownloadConfig>) => void;
+
   // Release Timeline View actions
   setReleaseViewMode: (mode: 'timeline' | 'repository') => void;
+  setReleaseShowMode: (mode: 'all' | 'unread') => void;
+  setReleaseLatestMode: (mode: 'all' | 'latest') => void;
   setReleaseSelectedFilters: (filters: string[]) => void;
   toggleReleaseSelectedFilter: (filterId: string) => void;
   clearReleaseSelectedFilters: () => void;
@@ -208,6 +422,9 @@ interface AppActions {
   setReleaseExpandedRepositories: (repoIds: Set<number>) => void;
   setReleaseIsRefreshing: (refreshing: boolean) => void;
   setIncludePreRelease: (include: boolean) => void;
+
+  // Backup/Export key inclusion preference
+  setIncludeKeysInBackup: (include: boolean) => void;
 
   // Fork Timeline View actions
   setForkViewMode: (mode: 'timeline' | 'repository') => void;
@@ -256,6 +473,13 @@ const initialSearchFilters: SearchFilters = {
   analysisFailed: undefined,
 };
 
+const initialGistSearchFilters: GistSearchFilters = {
+  query: '',
+  sortBy: 'updated',
+  sortOrder: 'desc',
+  isAnalyzed: undefined,
+};
+
 type PersistedAppState = Partial<
   Pick<
     AppState,
@@ -263,6 +487,11 @@ type PersistedAppState = Partial<
     | 'githubToken'
     | 'isAuthenticated'
     | 'repositories'
+    | 'gists'
+    | 'starredGists'
+    | 'gistSearchFilters'
+    | 'gistSearchResults'
+    | 'selectedGistCategory'
     | 'lastSync'
     | 'aiConfigs'
     | 'activeAIConfig'
@@ -270,6 +499,7 @@ type PersistedAppState = Partial<
     | 'activeWebDAVConfig'
     | 'lastBackup'
     | 'releases'
+    | 'releaseSourceSettings'
     | 'customCategories'
     | 'hiddenDefaultCategoryIds'
     | 'defaultCategoryOverrides'
@@ -288,9 +518,12 @@ type PersistedAppState = Partial<
     | 'forkSearchQuery'
     | 'forkExpandedRepositories'
     | 'releaseViewMode'
+    | 'releaseShowMode'
+    | 'releaseLatestMode'
     | 'releaseSelectedFilters'
     | 'releaseSearchQuery'
     | 'includePreRelease'
+    | 'includeKeysInBackup'
     | 'discoveryChannels'
     | 'discoveryRepos'
     | 'discoveryLastRefresh'
@@ -302,15 +535,19 @@ type PersistedAppState = Partial<
     | 'discoveryLanguage'
     | 'discoverySortBy'
     | 'discoverySortOrder'
+    | 'proxyConfig'
+    | 'rpcDownloadConfig'
     | 'subscriptionRepos'
     | 'subscriptionLastRefresh'
     | 'subscriptionIsLoading'
     | 'subscriptionChannels'
+    | 'headerMenuConfig'
   >
 > & {
   releaseSubscriptions?: unknown;
   readReleases?: unknown;
   readForks?: unknown;
+  analyzingGistIds?: unknown;
   releaseExpandedRepositories?: unknown;
   forkExpandedRepositories?: unknown;
 };
@@ -327,7 +564,101 @@ const normalizeNumberSet = (value: unknown): Set<number> => {
   return new Set<number>();
 };
 
-const normalizePersistedState = (
+// 新安装/重置配置的默认：已是最新格式版本，避免首次增量索引被误判为需要全量重建
+const defaultVectorSearchConfig: VectorSearchConfig = {
+  enabled: false,
+  workerUrl: '',
+  authToken: '',
+  embeddingConfigId: '',
+  indexMode: 'readme',
+  readmeMaxChars: 6000,
+  searchThreshold: 0.35,
+  searchTopK: 30,
+  enableHyDE: true,
+  enableReranking: true,
+  embeddingFormatVersion: EMBEDDING_FORMAT_VERSION,
+};
+
+// 持久化历史配置缺失 embeddingFormatVersion 时的回退版本：旧值为 1，确保旧用户触发一次重建
+export const LEGACY_EMBEDDING_FORMAT_VERSION = 1;
+
+export const isKnownEmbeddingFormatVersion = (value: unknown): value is number => (
+  typeof value === 'number'
+  && Number.isInteger(value)
+  && value >= LEGACY_EMBEDDING_FORMAT_VERSION
+  && value <= EMBEDDING_FORMAT_VERSION
+);
+
+const normalizeVectorSearchConfig = (
+  raw: unknown,
+  embeddingConfigs: unknown
+): VectorSearchConfig => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...defaultVectorSearchConfig };
+  }
+
+  const config = raw as Record<string, unknown>;
+  const configId = typeof config.embeddingConfigId === 'string' ? config.embeddingConfigId : '';
+  // 仅在确实存在 embeddingConfigId 时才查找 embedding 配置，避免每次 hydration 都遍历 embeddingConfigs
+  const hasValidConfig = configId
+    ? (Array.isArray(embeddingConfigs)
+        ? embeddingConfigs.some((cfg) => cfg && typeof cfg === 'object' && (cfg as { id?: unknown }).id === configId)
+        : false)
+    : false;
+  const searchThreshold = typeof config.searchThreshold === 'number' && Number.isFinite(config.searchThreshold) && config.searchThreshold >= 0 && config.searchThreshold <= 1
+    ? config.searchThreshold
+    : defaultVectorSearchConfig.searchThreshold;
+  const searchTopK = typeof config.searchTopK === 'number' && Number.isInteger(config.searchTopK) && config.searchTopK >= 5 && config.searchTopK <= 50
+    ? config.searchTopK
+    : defaultVectorSearchConfig.searchTopK;
+  // 持久化的 embeddingFormatVersion 缺失或越界时一律回落到 legacy 版本 1，触发一次全量重建；
+  // 不使用 defaultVectorSearchConfig.embeddingFormatVersion（= 最新版），否则旧用户会跳过重建
+  const embeddingFormatVersion = isKnownEmbeddingFormatVersion(config.embeddingFormatVersion)
+    ? config.embeddingFormatVersion
+    : LEGACY_EMBEDDING_FORMAT_VERSION;
+
+  return {
+    ...defaultVectorSearchConfig,
+    enabled: config.enabled === true && hasValidConfig,
+    workerUrl: typeof config.workerUrl === 'string' ? config.workerUrl : defaultVectorSearchConfig.workerUrl,
+    authToken: typeof config.authToken === 'string' ? config.authToken : defaultVectorSearchConfig.authToken,
+    embeddingConfigId: hasValidConfig ? configId : defaultVectorSearchConfig.embeddingConfigId,
+    indexMode: config.indexMode === 'description' ? 'description' : 'readme',
+    readmeMaxChars: typeof config.readmeMaxChars === 'number' && config.readmeMaxChars > 0
+      ? config.readmeMaxChars
+      : defaultVectorSearchConfig.readmeMaxChars,
+    searchThreshold,
+    searchTopK,
+    enableHyDE: typeof config.enableHyDE === 'boolean'
+      ? config.enableHyDE
+      : defaultVectorSearchConfig.enableHyDE,
+    enableReranking: typeof config.enableReranking === 'boolean'
+      ? config.enableReranking
+      : defaultVectorSearchConfig.enableReranking,
+    embeddingFormatVersion,
+  };
+};
+
+const mergeVectorSearchConfig = (
+  current: VectorSearchConfig,
+  patch: Partial<VectorSearchConfig>
+): VectorSearchConfig => {
+  const currentVersion = isKnownEmbeddingFormatVersion(current.embeddingFormatVersion)
+    ? current.embeddingFormatVersion
+    : defaultVectorSearchConfig.embeddingFormatVersion;
+  const patchVersion = patch.embeddingFormatVersion;
+  const embeddingFormatVersion = isKnownEmbeddingFormatVersion(patchVersion)
+    ? Math.max(currentVersion, patchVersion)
+    : currentVersion;
+
+  return {
+    ...current,
+    ...patch,
+    embeddingFormatVersion,
+  };
+};
+
+export const normalizePersistedState = (
   persisted: PersistedAppState | undefined,
   currentState: AppState & AppActions
 ): Partial<AppState & AppActions> => {
@@ -335,6 +666,8 @@ const normalizePersistedState = (
   const defaultDiscoveryChannelIds = new Set(defaultDiscoveryChannels.map((channel) => channel.id));
 
   const repositories = Array.isArray(safePersisted.repositories) ? safePersisted.repositories : [];
+  const gists = Array.isArray(safePersisted.gists) ? safePersisted.gists : [];
+  const starredGists = Array.isArray(safePersisted.starredGists) ? safePersisted.starredGists : [];
   const releases = Array.isArray(safePersisted.releases) ? safePersisted.releases : [];
 
   // Migration for old users: mark repos with existing releases as already synced
@@ -368,9 +701,19 @@ const normalizePersistedState = (
         ? safePersisted.theme
         : 'dark',
     repositories: migratedRepositories,
+    gists,
+    starredGists,
+    gistSearchResults: Array.isArray(safePersisted.gistSearchResults) ? safePersisted.gistSearchResults : gists,
+    selectedGistCategory: safePersisted.selectedGistCategory === 'starred' || safePersisted.selectedGistCategory === 'mine'
+      ? safePersisted.selectedGistCategory
+      : 'all',
+    // 不恢复 analyzingGistIds：异步分析任务无法在页面重载后存活，
+    // 恢复会导致 Gist 卡片永久卡在“分析中”状态。
+    analyzingGistIds: new Set<string>(),
     releases,
     searchResults: migratedRepositories,
     releaseSubscriptions: normalizeNumberSet(safePersisted.releaseSubscriptions),
+    releaseSourceSettings: normalizeReleaseSourceSettings(safePersisted.releaseSourceSettings),
     readReleases: normalizeNumberSet(safePersisted.readReleases),
     readForks: normalizeNumberSet(safePersisted.readForks),
     forks: Array.isArray(safePersisted.forks) ? safePersisted.forks : [],
@@ -386,7 +729,19 @@ const normalizePersistedState = (
       sortBy: safePersisted.searchFilters?.sortBy || 'stars',
       sortOrder: safePersisted.searchFilters?.sortOrder || 'desc',
     },
+    gistSearchFilters: {
+      ...initialGistSearchFilters,
+      ...safePersisted.gistSearchFilters,
+      sortBy: safePersisted.gistSearchFilters?.sortBy || 'updated',
+      sortOrder: safePersisted.gistSearchFilters?.sortOrder || 'desc',
+    },
     webdavConfigs: Array.isArray(safePersisted.webdavConfigs) ? safePersisted.webdavConfigs : [],
+    embeddingConfigs: Array.isArray(safePersisted.embeddingConfigs) ? safePersisted.embeddingConfigs : [],
+    activeEmbeddingConfig: typeof safePersisted.activeEmbeddingConfig === 'string' ? safePersisted.activeEmbeddingConfig : null,
+    vectorSearchConfig: normalizeVectorSearchConfig(
+      safePersisted.vectorSearchConfig,
+      safePersisted.embeddingConfigs
+    ),
     customCategories: Array.isArray(safePersisted.customCategories) ? safePersisted.customCategories : [],
     hiddenDefaultCategoryIds: (() => {
       const persistedIds = (safePersisted as Record<string, unknown>).hiddenDefaultCategoryIds;
@@ -406,6 +761,8 @@ const normalizePersistedState = (
     language: safePersisted.language || 'zh',
     isAuthenticated: !!(safePersisted.user && safePersisted.githubToken),
     releaseViewMode: safePersisted.releaseViewMode || 'timeline',
+    releaseShowMode: safePersisted.releaseShowMode === 'unread' ? 'unread' : 'all',
+    releaseLatestMode: safePersisted.releaseLatestMode === 'latest' ? 'latest' : 'all',
     releaseSelectedFilters: Array.isArray(safePersisted.releaseSelectedFilters) ? safePersisted.releaseSelectedFilters : [],
     releaseSearchQuery: typeof safePersisted.releaseSearchQuery === 'string' ? safePersisted.releaseSearchQuery : '',
     discoveryChannels: (() => {
@@ -553,6 +910,58 @@ const normalizePersistedState = (
       }).concat(
         defaultSubscriptionChannels.filter(dch => !persisted.some((ch: unknown) => (ch as Record<string, unknown>).id === dch.id))
       );
+    })(),
+    proxyConfig: (() => {
+      const p = (safePersisted as Record<string, unknown>).proxyConfig;
+      if (p && typeof p === 'object') {
+        const obj = p as Record<string, unknown>;
+        const validType = obj.type === 'http' || obj.type === 'socks5' ? obj.type : 'http';
+        const validHost = typeof obj.host === 'string' ? obj.host : '';
+        const validPort = typeof obj.port === 'number' && Number.isFinite(obj.port) ? obj.port : 7890;
+        return {
+          enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
+          type: validType as import('../types').ProxyType,
+          host: validHost,
+          port: validPort,
+          username: typeof obj.username === 'string' ? obj.username : undefined,
+          // password 不从持久化恢复，仅在内存中
+        };
+      }
+      return { enabled: false, type: 'http' as const, host: '', port: 7890 };
+    })(),
+    rpcDownloadConfig: (() => {
+      const r = (safePersisted as Record<string, unknown>).rpcDownloadConfig;
+      if (r && typeof r === 'object') {
+        const obj = r as Record<string, unknown>;
+        return {
+          enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
+          host: typeof obj.host === 'string' ? obj.host : '',
+          port: typeof obj.port === 'number' && Number.isFinite(obj.port) ? obj.port : 6800,
+          secret: typeof obj.secret === 'string' ? obj.secret : undefined,
+        };
+      }
+      return { enabled: false, host: '', port: 6800 };
+    })(),
+    headerMenuConfig: (() => {
+      const persisted = (safePersisted as Record<string, unknown>).headerMenuConfig;
+      if (!Array.isArray(persisted)) return defaultHeaderMenuConfig;
+      // 合并：确保所有默认菜单都存在，保留用户自定义的 visible/order
+      // 防御性过滤：跳过非对象或 null 的损坏数据
+      const persistedMap = new Map(
+        persisted
+          .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+          .map((item) => [item.id, item])
+      );
+      return defaultHeaderMenuConfig.map((defaultItem) => {
+        const persistedItem = persistedMap.get(defaultItem.id);
+        if (!persistedItem) return defaultItem;
+        const isRequired = REQUIRED_HEADER_MENU_IDS.has(defaultItem.id);
+        return {
+          ...defaultItem,
+          visible: isRequired ? true : (typeof persistedItem.visible === 'boolean' ? persistedItem.visible : defaultItem.visible),
+          order: typeof persistedItem.order === 'number' ? persistedItem.order : defaultItem.order,
+        };
+      });
     })(),
   };
 };
@@ -714,11 +1123,23 @@ export const useAppStore = create<AppState & AppActions>()(
       githubToken: null,
       isAuthenticated: false,
       repositories: [],
+      gists: [],
+      starredGists: [],
+      gistSearchFilters: initialGistSearchFilters,
+      gistSearchResults: [],
+      selectedGistCategory: 'all',
+      analyzingGistIds: new Set<string>(),
       isLoading: false,
+      isSyncingStars: false,
       lastSync: null,
       analyzingRepositoryIds: new Set<number>(),
       aiConfigs: [],
       activeAIConfig: null,
+      embeddingConfigs: [],
+      activeEmbeddingConfig: null,
+      vectorSearchConfig: { ...defaultVectorSearchConfig },
+      vectorSearchStatus: { connected: false, vectorCount: 0, dimensions: 0 },
+      vectorIndexingState: { isIndexing: false, phase: null, phaseDone: 0, phaseTotal: 0, result: null },
       webdavConfigs: [],
       activeWebDAVConfig: null,
       lastBackup: null,
@@ -726,6 +1147,7 @@ export const useAppStore = create<AppState & AppActions>()(
       searchResults: [],
       releases: [],
       releaseSubscriptions: new Set<number>(),
+      releaseSourceSettings: defaultReleaseSourceSettings,
       readReleases: new Set<number>(),
       customCategories: [],
       hiddenDefaultCategoryIds: [],
@@ -741,14 +1163,19 @@ export const useAppStore = create<AppState & AppActions>()(
       updateNotification: null,
       analysisProgress: { current: 0, total: 0 },
       backendApiSecret: readSessionBackendSecret(),
+      proxyConfig: { enabled: false, type: 'http', host: '', port: 7890 },
+      rpcDownloadConfig: { enabled: false, host: '', port: 6800 },
       isSidebarCollapsed: false,
       readmeModalOpen: false,
       releaseViewMode: 'timeline',
+      releaseShowMode: 'all',
+      releaseLatestMode: 'all',
       releaseSelectedFilters: [],
       releaseSearchQuery: '',
       releaseExpandedRepositories: new Set<number>(),
       releaseIsRefreshing: false,
       includePreRelease: true,
+      includeKeysInBackup: false,
 
       forks: [],
       readForks: new Set<number>(),
@@ -782,14 +1209,15 @@ export const useAppStore = create<AppState & AppActions>()(
       subscriptionLastRefresh: { 'most-stars': null, 'most-forks': null, 'most-dev': null, 'trending': null },
       subscriptionIsLoading: { 'most-stars': false, 'most-forks': false, 'most-dev': false, 'trending': false },
       subscriptionChannels: defaultSubscriptionChannels,
+      headerMenuConfig: defaultHeaderMenuConfig,
 
       // Auth actions
       setUser: (user) => {
-        console.log('Setting user:', user);
+        logger.info('store.setUser', 'Setting user', { hasUser: !!user });
         set({ user, isAuthenticated: !!user });
       },
       setGitHubToken: (token) => {
-        console.log('Setting GitHub token:', !!token);
+        logger.info('store.setGitHubToken', 'Setting GitHub token', { hasToken: !!token });
         set({ githubToken: token });
       },
       logout: () => set({
@@ -797,8 +1225,13 @@ export const useAppStore = create<AppState & AppActions>()(
         githubToken: null,
         isAuthenticated: false,
         repositories: [],
+        gists: [],
+        starredGists: [],
+        gistSearchResults: [],
+        analyzingGistIds: new Set(),
         releases: [],
         releaseSubscriptions: new Set(),
+        releaseSourceSettings: defaultReleaseSourceSettings,
         readReleases: new Set(),
         forks: [],
         readForks: new Set(),
@@ -815,12 +1248,65 @@ export const useAppStore = create<AppState & AppActions>()(
         });
         set({ repositories: restoredRepositories, searchResults: restoredRepositories });
       },
-      updateRepository: (repo) => set((state) => {
+      updateRepository: (repo) => {
         void saveRepositoryAnalysisSnapshot(repo);
-        const updatedRepositories = state.repositories.map(r => r.id === repo.id ? repo : r);
+        set((state) => {
+          const repositoriesResult = replaceRepositoryInList(state.repositories, repo);
+          const searchResultsResult = state.searchResults === state.repositories
+            ? repositoriesResult
+            : replaceRepositoryInList(state.searchResults, repo);
+
+          if (!repositoriesResult.changed && !searchResultsResult.changed) {
+            return state;
+          }
+
+          return {
+            repositories: repositoriesResult.repositories,
+            searchResults: searchResultsResult.repositories
+          };
+        });
+      },
+      updateRepositoriesMetadata: (updates) => set((state) => {
+        if (!updates.length) return state;
+        const patchMap = new Map(updates.map((u) => [u.id, u.patch]));
+
+        const applyPatches = (list: Repository[]): { repositories: Repository[]; changed: boolean } => {
+          let changed = false;
+          // 用 Map 索引避免多次 findIndex
+          const indexById = new Map(list.map((r, i) => [r.id, i]));
+          const next = list.slice();
+          for (const [id, patch] of patchMap) {
+            const idx = indexById.get(id);
+            if (idx === undefined) continue;
+            const merged = { ...next[idx], ...patch };
+            if (!areRepositoryRecordsEqual(next[idx], merged)) {
+              next[idx] = merged;
+              changed = true;
+            }
+          }
+          return { repositories: next, changed };
+        };
+
+        const repositoriesResult = applyPatches(state.repositories);
+        const searchResultsResult = state.searchResults === state.repositories
+          ? repositoriesResult
+          : applyPatches(state.searchResults);
+
+        if (!repositoriesResult.changed && !searchResultsResult.changed) {
+          return state;
+        }
+
+        if (repositoriesResult.changed) {
+          repositoriesResult.repositories.forEach((repo) => {
+            if (patchMap.has(repo.id)) {
+              void saveRepositoryAnalysisSnapshot(repo);
+            }
+          });
+        }
+
         return {
-          repositories: updatedRepositories,
-          searchResults: state.searchResults.map(r => r.id === repo.id ? repo : r)
+          repositories: repositoriesResult.repositories,
+          searchResults: searchResultsResult.repositories,
         };
       }),
       addRepository: (repo) => set((state) => {
@@ -860,6 +1346,7 @@ export const useAppStore = create<AppState & AppActions>()(
         };
       }),
       setLoading: (isLoading) => set({ isLoading }),
+      setSyncingStars: (isSyncingStars) => set({ isSyncingStars }),
       setLastSync: (lastSync) => set({ lastSync }),
       deleteRepository: (repoId) => set((state) => {
         const nextReleaseSubscriptions = new Set(state.releaseSubscriptions);
@@ -880,6 +1367,11 @@ export const useAppStore = create<AppState & AppActions>()(
         };
       }),
       setAnalyzingRepository: (repoId, isAnalyzing) => set((state) => {
+        const alreadyAnalyzing = state.analyzingRepositoryIds.has(repoId);
+        if (alreadyAnalyzing === isAnalyzing) {
+          return state;
+        }
+
         const nextAnalyzingIds = new Set(state.analyzingRepositoryIds);
         if (isAnalyzing) {
           nextAnalyzingIds.add(repoId);
@@ -887,6 +1379,58 @@ export const useAppStore = create<AppState & AppActions>()(
           nextAnalyzingIds.delete(repoId);
         }
         return { analyzingRepositoryIds: nextAnalyzingIds };
+      }),
+
+      // Gist actions
+      setGists: (gists) => set((state) => ({
+        gists,
+        gistSearchResults: state.gistSearchFilters.query ? state.gistSearchResults : gists,
+      })),
+      setStarredGists: (starredGists) => set({ starredGists }),
+      updateGist: (gist) => set((state) => {
+        const gistsResult = replaceGistInList(state.gists, gist);
+        const starredResult = replaceGistInList(state.starredGists, gist);
+        const searchResult = replaceGistInList(state.gistSearchResults, gist);
+        const isMine = !!state.user?.login && gist.owner?.login === state.user.login;
+
+        return {
+          gists: gistsResult.found
+            ? gistsResult.gists
+            : isMine
+              ? [gist, ...state.gists]
+              : state.gists,
+          starredGists: starredResult.found ? starredResult.gists : state.starredGists,
+          gistSearchResults: searchResult.found ? searchResult.gists : state.gistSearchResults,
+        };
+      }),
+      deleteGist: (gistId) => set((state) => {
+        const nextAnalyzingIds = new Set(state.analyzingGistIds);
+        nextAnalyzingIds.delete(gistId);
+        return {
+          gists: state.gists.filter(gist => gist.id !== gistId),
+          starredGists: state.starredGists.filter(gist => gist.id !== gistId),
+          gistSearchResults: state.gistSearchResults.filter(gist => gist.id !== gistId),
+          analyzingGistIds: nextAnalyzingIds,
+        };
+      }),
+      setGistSearchFilters: (filters) => set((state) => ({
+        gistSearchFilters: { ...state.gistSearchFilters, ...filters },
+      })),
+      setGistSearchResults: (gistSearchResults) => set({ gistSearchResults }),
+      setSelectedGistCategory: (selectedGistCategory) => set({ selectedGistCategory }),
+      setAnalyzingGist: (gistId, isAnalyzing) => set((state) => {
+        const alreadyAnalyzing = state.analyzingGistIds.has(gistId);
+        if (alreadyAnalyzing === isAnalyzing) {
+          return state;
+        }
+
+        const nextAnalyzingIds = new Set(state.analyzingGistIds);
+        if (isAnalyzing) {
+          nextAnalyzingIds.add(gistId);
+        } else {
+          nextAnalyzingIds.delete(gistId);
+        }
+        return { analyzingGistIds: nextAnalyzingIds };
       }),
 
       // AI actions
@@ -921,6 +1465,43 @@ export const useAppStore = create<AppState & AppActions>()(
       setActiveWebDAVConfig: (activeWebDAVConfig) => set({ activeWebDAVConfig }),
       setWebDAVConfigs: (webdavConfigs) => set({ webdavConfigs }),
       setLastBackup: (lastBackup) => set({ lastBackup }),
+
+      // Embedding actions
+      addEmbeddingConfig: (config) => set((state) => ({
+        embeddingConfigs: [...state.embeddingConfigs, config]
+      })),
+      updateEmbeddingConfig: (id, updates) => set((state) => ({
+        embeddingConfigs: state.embeddingConfigs.map(config =>
+          config.id === id ? { ...config, ...updates } : config
+        )
+      })),
+      deleteEmbeddingConfig: (id) => set((state) => ({
+        embeddingConfigs: state.embeddingConfigs.filter(config => config.id !== id),
+        activeEmbeddingConfig: state.activeEmbeddingConfig === id ? null : state.activeEmbeddingConfig,
+        vectorSearchConfig: state.vectorSearchConfig.embeddingConfigId === id
+          ? { ...state.vectorSearchConfig, embeddingConfigId: '', enabled: false }
+          : state.vectorSearchConfig,
+      })),
+      setActiveEmbeddingConfig: (activeEmbeddingConfig) => set({ activeEmbeddingConfig }),
+      setEmbeddingConfigs: (embeddingConfigs) => set((state) => {
+        const ids = new Set(embeddingConfigs.map(config => config.id));
+        const activeEmbeddingConfig = state.activeEmbeddingConfig && ids.has(state.activeEmbeddingConfig)
+          ? state.activeEmbeddingConfig
+          : null;
+        const vectorSearchConfig = ids.has(state.vectorSearchConfig.embeddingConfigId)
+          ? state.vectorSearchConfig
+          : { ...state.vectorSearchConfig, embeddingConfigId: '', enabled: false };
+        return { embeddingConfigs, activeEmbeddingConfig, vectorSearchConfig };
+      }),
+
+      // Vector Search actions
+      setVectorSearchConfig: (config) => set((state) => ({
+        vectorSearchConfig: mergeVectorSearchConfig(state.vectorSearchConfig, config)
+      })),
+      setVectorSearchStatus: (status) => set({ vectorSearchStatus: status }),
+      setVectorIndexingState: (indexingState) => set((state) => ({
+        vectorIndexingState: { ...state.vectorIndexingState, ...indexingState }
+      })),
 
       // Search actions
       setSearchFilters: (filters) => set((state) => {
@@ -980,9 +1561,113 @@ export const useAppStore = create<AppState & AppActions>()(
           releaseExpandedRepositories: nextExpandedRepos,
         };
       }),
+      removeReleasesByRepoFullName: (fullName) => set((state) => {
+        const targetKey = normalizeRepoKey(fullName);
+        const filteredReleases = state.releases.filter(release => normalizeRepoKey(release.repository.full_name) !== targetKey);
+        const remainingReleaseIds = new Set(filteredReleases.map(r => r.id));
+        const removedRepoIds = new Set(
+          state.releases
+            .filter(release => normalizeRepoKey(release.repository.full_name) === targetKey)
+            .map(release => release.repository.id)
+        );
+        const nextExpandedRepos = new Set(state.releaseExpandedRepositories);
+        removedRepoIds.forEach(repoId => nextExpandedRepos.delete(repoId));
+        return {
+          releases: filteredReleases,
+          readReleases: new Set(Array.from(state.readReleases).filter(releaseId => remainingReleaseIds.has(releaseId))),
+          releaseExpandedRepositories: nextExpandedRepos,
+        };
+      }),
+      setReleaseSourceSettings: (settings) => set({ releaseSourceSettings: normalizeReleaseSourceSettings(settings) }),
+      setReleaseEnabledSources: (sourceIds) => set((state) => ({
+        releaseSourceSettings: normalizeReleaseSourceSettings({
+          ...state.releaseSourceSettings,
+          enabledSourceIds: sourceIds,
+        }),
+      })),
+      toggleReleaseSource: (sourceId) => set((state) => {
+        const settings = normalizeReleaseSourceSettings(state.releaseSourceSettings);
+        const enabled = new Set(settings.enabledSourceIds);
+        if (enabled.has(sourceId)) {
+          if (enabled.size === 1) return state;
+          enabled.delete(sourceId);
+        } else {
+          enabled.add(sourceId);
+        }
+        return {
+          releaseSourceSettings: {
+            ...settings,
+            enabledSourceIds: Array.from(enabled),
+          },
+        };
+      }),
+      setReleaseSourceRepositories: (sourceId, repos) => set((state) => {
+        const settings = normalizeReleaseSourceSettings(state.releaseSourceSettings);
+        const listKey = sourceId === WATCH_CUSTOM_RELEASE_SOURCE_ID ? 'watchCustomReleaseRepos' : 'customReleaseRepos';
+        return {
+          releaseSourceSettings: normalizeReleaseSourceSettings({
+            ...settings,
+            [listKey]: repos,
+          }),
+        };
+      }),
+      addReleaseSourceRepository: (sourceId, repo) => set((state) => {
+        const settings = normalizeReleaseSourceSettings(state.releaseSourceSettings);
+        const listKey = sourceId === WATCH_CUSTOM_RELEASE_SOURCE_ID ? 'watchCustomReleaseRepos' : 'customReleaseRepos';
+        const repoKey = normalizeRepoKey(repo.full_name);
+        if (settings[listKey].some(item => normalizeRepoKey(item.full_name) === repoKey)) {
+          return state;
+        }
+        return {
+          releaseSourceSettings: {
+            ...settings,
+            [listKey]: [...settings[listKey], repo],
+          },
+        };
+      }),
+      removeReleaseSourceRepository: (sourceId, fullName) => set((state) => {
+        const settings = normalizeReleaseSourceSettings(state.releaseSourceSettings);
+        const listKey = sourceId === WATCH_CUSTOM_RELEASE_SOURCE_ID ? 'watchCustomReleaseRepos' : 'customReleaseRepos';
+        const repoKey = normalizeRepoKey(fullName);
+        return {
+          releaseSourceSettings: {
+            ...settings,
+            [listKey]: settings[listKey].filter(repo => normalizeRepoKey(repo.full_name) !== repoKey),
+          },
+        };
+      }),
+      updateReleaseSourceRepository: (sourceId, fullName, updates) => set((state) => {
+        const settings = normalizeReleaseSourceSettings(state.releaseSourceSettings);
+        const listKey = sourceId === WATCH_CUSTOM_RELEASE_SOURCE_ID ? 'watchCustomReleaseRepos' : 'customReleaseRepos';
+        const repoKey = normalizeRepoKey(fullName);
+        return {
+          releaseSourceSettings: {
+            ...settings,
+            [listKey]: settings[listKey].map(repo =>
+              normalizeRepoKey(repo.full_name) === repoKey ? { ...repo, ...updates } : repo
+            ),
+          },
+        };
+      }),
       markReleaseAsRead: (releaseId) => set((state) => {
         const newReadReleases = new Set(state.readReleases);
         newReadReleases.add(releaseId);
+
+        // In 'latest' mode, marking the latest release as read also marks all other releases of that repo
+        if (state.releaseLatestMode === 'latest') {
+          const markedRelease = state.releases.find(r => r.id === releaseId);
+          if (markedRelease) {
+            const repoId = markedRelease.repository.id;
+            const repoReleases = state.releases.filter(r => r.repository.id === repoId);
+            const latestRepoRelease = repoReleases.reduce((latest, r) =>
+              r.published_at > latest.published_at ? r : latest
+            , repoReleases[0]);
+            if (latestRepoRelease && latestRepoRelease.id === releaseId) {
+              repoReleases.forEach(r => newReadReleases.add(r.id));
+            }
+          }
+        }
+
         return { readReleases: newReadReleases };
       }),
       markAllReleasesAsRead: () => set((state) => {
@@ -1260,6 +1945,11 @@ export const useAppStore = create<AppState & AppActions>()(
       setLanguage: (language) => set({ language }),
       setSidebarCollapsed: (isSidebarCollapsed) => set({ isSidebarCollapsed }),
       setReadmeModalOpen: (readmeModalOpen) => set({ readmeModalOpen }),
+      setHeaderMenuConfig: (config) => set({
+        headerMenuConfig: config.map(item =>
+          REQUIRED_HEADER_MENU_IDS.has(item.id) ? { ...item, visible: true } : item
+        ),
+      }),
 
       // Hydration state
       setHasHydrated: (hasHydrated) => set({ hasHydrated }),
@@ -1272,9 +1962,17 @@ export const useAppStore = create<AppState & AppActions>()(
         writeSessionBackendSecret(backendApiSecret);
         set({ backendApiSecret });
       },
+      setProxyConfig: (updates) => set((state) => ({
+        proxyConfig: { ...state.proxyConfig, ...updates }
+      })),
+      setRpcDownloadConfig: (updates) => set((state) => ({
+        rpcDownloadConfig: { ...state.rpcDownloadConfig, ...updates }
+      })),
 
       // Release Timeline View actions
       setReleaseViewMode: (releaseViewMode) => set({ releaseViewMode }),
+      setReleaseShowMode: (releaseShowMode) => set({ releaseShowMode }),
+      setReleaseLatestMode: (releaseLatestMode) => set({ releaseLatestMode }),
       setReleaseSelectedFilters: (releaseSelectedFilters) => set({ releaseSelectedFilters }),
       toggleReleaseSelectedFilter: (filterId) => set((state) => ({
         releaseSelectedFilters: state.releaseSelectedFilters.includes(filterId)
@@ -1295,6 +1993,7 @@ export const useAppStore = create<AppState & AppActions>()(
       setReleaseExpandedRepositories: (releaseExpandedRepositories) => set({ releaseExpandedRepositories }),
       setReleaseIsRefreshing: (releaseIsRefreshing) => set({ releaseIsRefreshing }),
       setIncludePreRelease: (includePreRelease) => set({ includePreRelease }),
+      setIncludeKeysInBackup: (includeKeysInBackup) => set({ includeKeysInBackup }),
 
       // Fork actions
       setForks: (forks) => set({ forks }),
@@ -1427,7 +2126,7 @@ export const useAppStore = create<AppState & AppActions>()(
     }),
     {
       name: 'github-stars-manager',
-      version: 5,
+      version: 9,
       storage: debouncedPersistStorage,
       partialize: (state) => ({
         // 持久化用户信息和认证状态
@@ -1439,17 +2138,37 @@ export const useAppStore = create<AppState & AppActions>()(
         repositories: state.repositories,
         lastSync: state.lastSync,
 
+        // 持久化 Gist 数据
+        gists: state.gists,
+        starredGists: state.starredGists,
+        gistSearchFilters: {
+          sortBy: state.gistSearchFilters.sortBy,
+          sortOrder: state.gistSearchFilters.sortOrder,
+        },
+        selectedGistCategory: state.selectedGistCategory,
+        analyzingGistIds: Array.from(state.analyzingGistIds),
+
         // 持久化AI配置
         aiConfigs: state.aiConfigs,
         activeAIConfig: state.activeAIConfig,
+
+        // 持久化Embedding配置
+        embeddingConfigs: state.embeddingConfigs,
+        activeEmbeddingConfig: state.activeEmbeddingConfig,
+
+        // 持久化向量搜索配置
+        vectorSearchConfig: state.vectorSearchConfig,
+        // 持久化向量搜索状态（vectorCount 等，跨重启保留）
+        vectorSearchStatus: state.vectorSearchStatus,
 
         // 持久化WebDAV配置
         webdavConfigs: state.webdavConfigs,
         activeWebDAVConfig: state.activeWebDAVConfig,
         lastBackup: state.lastBackup,
 
-        // 持久化Release订阅和已读状态
+        // 持久化Release订阅、来源和已读状态
         releaseSubscriptions: Array.from(state.releaseSubscriptions),
+        releaseSourceSettings: state.releaseSourceSettings,
         readReleases: Array.from(state.readReleases),
         releases: state.releases,
 
@@ -1473,6 +2192,7 @@ export const useAppStore = create<AppState & AppActions>()(
         selectedCategory: state.selectedCategory,
         language: state.language,
         isSidebarCollapsed: state.isSidebarCollapsed,
+        headerMenuConfig: state.headerMenuConfig,
 
         // backendApiSecret: 保留在内存中，不持久化（安全考虑）
 
@@ -1484,10 +2204,13 @@ export const useAppStore = create<AppState & AppActions>()(
 
         // 持久化Release页面视图设置
         releaseViewMode: state.releaseViewMode,
+        releaseShowMode: state.releaseShowMode,
+        releaseLatestMode: state.releaseLatestMode,
         releaseSelectedFilters: state.releaseSelectedFilters,
         releaseSearchQuery: state.releaseSearchQuery,
         releaseExpandedRepositories: Array.from(state.releaseExpandedRepositories),
         includePreRelease: state.includePreRelease,
+        includeKeysInBackup: state.includeKeysInBackup,
 
         // 持久化Fork页面视图设置
         forkViewMode: state.forkViewMode,
@@ -1512,10 +2235,33 @@ export const useAppStore = create<AppState & AppActions>()(
       discoverySortBy: state.discoverySortBy,
       discoverySortOrder: state.discoverySortOrder,
       discoverySelectedTopic: state.discoverySelectedTopic,
+      // 持久化代理配置，但排除密码（安全考虑）
+      proxyConfig: {
+        enabled: state.proxyConfig.enabled,
+        type: state.proxyConfig.type,
+        host: state.proxyConfig.host,
+        port: state.proxyConfig.port,
+        username: state.proxyConfig.username,
+        // password 不持久化，仅保留在内存中
+      },
+      // 持久化 RPC 下载配置（含密钥，确保重启后不丢失）
+      rpcDownloadConfig: {
+        enabled: state.rpcDownloadConfig.enabled,
+        host: state.rpcDownloadConfig.host,
+        port: state.rpcDownloadConfig.port,
+        secret: state.rpcDownloadConfig.secret,
+      },
       }),
       migrate: (persistedState) => {
         // 版本升级适配处理
         const state = persistedState as PersistedAppState | undefined;
+
+        if (state && !state.releaseSourceSettings) {
+          console.log('Migrating from old version: initializing releaseSourceSettings');
+          state.releaseSourceSettings = defaultReleaseSourceSettings;
+        } else if (state) {
+          state.releaseSourceSettings = normalizeReleaseSourceSettings(state.releaseSourceSettings);
+        }
 
         // 从旧版本升级时，确保 categoryOrder 字段存在
         if (state && !Array.isArray(state.categoryOrder)) {
@@ -1533,6 +2279,12 @@ export const useAppStore = create<AppState & AppActions>()(
         if (state && typeof state.defaultCategoryOverrides !== 'object') {
           console.log('Migrating from old version: initializing defaultCategoryOverrides');
           state.defaultCategoryOverrides = {};
+        }
+
+        // 从旧版本升级时，确保 vectorSearchStatus 字段存在（vectorCount 等）
+        if (state && !state.vectorSearchStatus) {
+          console.log('Migrating from old version: initializing vectorSearchStatus');
+          state.vectorSearchStatus = { connected: false, vectorCount: 0, dimensions: 0 };
         }
 
         // 迁移仓库数据中的旧标记
@@ -1613,6 +2365,11 @@ export const useAppStore = create<AppState & AppActions>()(
   if (state && !state.discoveryPlatform) {
     state.discoveryPlatform = 'All';
   }
+  // 版本 6→7：新增 includeKeysInBackup（默认 false，安全优先）
+  if (state && typeof state.includeKeysInBackup !== 'boolean') {
+    console.log('Migrating: initializing includeKeysInBackup to false (security first)');
+    state.includeKeysInBackup = false;
+  }
   if (state && !state.discoveryLanguage) {
     state.discoveryLanguage = 'All';
   }
@@ -1633,6 +2390,38 @@ export const useAppStore = create<AppState & AppActions>()(
     };
   }
 
+  // v5→v6: 初始化 proxyConfig
+  if (state && !(state as Record<string, unknown>).proxyConfig) {
+    (state as Record<string, unknown>).proxyConfig = { enabled: false, type: 'http', host: '', port: 7890 };
+  }
+
+  // 初始化 rpcDownloadConfig
+  if (state && !(state as Record<string, unknown>).rpcDownloadConfig) {
+    (state as Record<string, unknown>).rpcDownloadConfig = { enabled: false, host: '', port: 6800 };
+  }
+
+  // v8→v9: 初始化 headerMenuConfig
+  if (state && !Array.isArray((state as Record<string, unknown>).headerMenuConfig)) {
+    (state as Record<string, unknown>).headerMenuConfig = defaultHeaderMenuConfig;
+  }
+
+  // 初始化 embeddingConfigs
+  if (state && !Array.isArray((state as Record<string, unknown>).embeddingConfigs)) {
+    (state as Record<string, unknown>).embeddingConfigs = [];
+  }
+  if (state && typeof (state as Record<string, unknown>).activeEmbeddingConfig !== 'string') {
+    (state as Record<string, unknown>).activeEmbeddingConfig = null;
+  }
+
+  // 初始化/迁移 vectorSearchConfig
+  if (state) {
+    const stateRecord = state as Record<string, unknown>;
+    stateRecord.vectorSearchConfig = normalizeVectorSearchConfig(
+      stateRecord.vectorSearchConfig,
+      stateRecord.embeddingConfigs
+    );
+  }
+
         return state as PersistedAppState;
       },
       merge: (persistedState, currentState) => {
@@ -1640,13 +2429,33 @@ export const useAppStore = create<AppState & AppActions>()(
           persistedState as PersistedAppState | undefined,
           currentState as AppState & AppActions
         );
-        return { ...currentState, ...normalized };
+
+        logger.info('store.hydrate', 'Store rehydrated', {
+          isAuthenticated: normalized.isAuthenticated,
+          repositoriesCount: normalized.repositories?.length || 0,
+          gistsCount: normalized.gists?.length || 0,
+          lastSync: normalized.lastSync,
+          language: normalized.language,
+          webdavConfigsCount: normalized.webdavConfigs?.length || 0,
+          customCategoriesCount: normalized.customCategories?.length || 0,
+        });
+
+        return {
+          ...currentState,
+          ...normalized,
+        };
       },
-      onRehydrateStorage: (state) => (_rehydratedState, error) => {
-        if (error) {
-          console.error('Store hydration failed', error);
-        }
-        state.setHasHydrated(true);
+      onRehydrateStorage: (state) => {
+        const hydrationStart = Date.now();
+        return (_rehydratedState, error) => {
+          const elapsedMs = Date.now() - hydrationStart;
+          if (error) {
+            logger.errorFromError('store.hydrate', 'Store hydration failed', error, { elapsedMs });
+          } else {
+            logger.info('store.hydrate', 'Store hydration complete', { elapsedMs });
+          }
+          state.setHasHydrated(true);
+        };
       },
     }
   )

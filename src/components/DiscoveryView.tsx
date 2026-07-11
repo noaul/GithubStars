@@ -601,6 +601,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
             ai_platforms: existingRepo.ai_platforms,
             analyzed_at: existingRepo.analyzed_at,
             analysis_failed: existingRepo.analysis_failed,
+            analysis_error: existingRepo.analysis_error,
           };
         }
         const persisted = persistedAnalyses.get(newRepo.id);
@@ -612,6 +613,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
             ai_platforms: persisted.ai_platforms,
             analyzed_at: persisted.analyzed_at,
             analysis_failed: persisted.analysis_failed,
+            analysis_error: persisted.analysis_error,
           };
         }
         return newRepo;
@@ -653,7 +655,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
         setDiscoveryLoading(channelId, false);
       }
     }
-  }, [githubToken, t, setDiscoveryLoading, setDiscoveryLoadingMore, setDiscoveryLoadMoreError, setDiscoveryRepos, setDiscoveryLastRefresh, discoveryPlatform, discoveryLanguage, discoverySortBy, discoverySortOrder, discoverySearchQuery, discoverySelectedTopic, setDiscoveryHasMore, setDiscoveryNextPage, setDiscoveryTotalCount, appendDiscoveryRepos, trendingTimeRange]);
+  }, [githubToken, t, toast, setDiscoveryLoading, setDiscoveryLoadingMore, setDiscoveryLoadMoreError, setDiscoveryRepos, setDiscoveryLastRefresh, discoveryPlatform, discoveryLanguage, discoverySortBy, discoverySortOrder, discoverySearchQuery, discoverySelectedTopic, setDiscoveryHasMore, setDiscoveryNextPage, setDiscoveryTotalCount, appendDiscoveryRepos, trendingTimeRange]);
 
   // 切换频道时恢复滚动位置，并自动加载空数据
   useEffect(() => {
@@ -682,7 +684,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
     if (selectedDiscoveryChannel === 'topic' && discoverySelectedTopic) {
       refreshChannel('topic', 1, false);
     }
-  }, [discoverySelectedTopic, selectedDiscoveryChannel]);
+  }, [discoverySelectedTopic, selectedDiscoveryChannel, refreshChannel]);
 
   const formatLastRefresh = useCallback((timestamp: string | null) => {
     if (!timestamp) return '';
@@ -826,6 +828,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
               category_locked: wasCategoryLocked,
               analyzed_at: new Date().toISOString(),
               analysis_failed: false,
+              analysis_error: undefined,
             };
             updateDiscoveryRepo(updatedRepo);
             discoveryAnalysisStorage.saveAnalysis(updatedRepo.id, {
@@ -834,6 +837,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
               ai_platforms: result.platforms,
               analyzed_at: updatedRepo.analyzed_at,
               analysis_failed: false,
+              analysis_error: undefined,
             });
           } else if (!result.success && result.repo) {
             const failedRepo: DiscoveryRepo = {
@@ -843,11 +847,13 @@ export const DiscoveryView: React.FC = React.memo(() => {
               platform: discoveryPlatform,
               analyzed_at: new Date().toISOString(),
               analysis_failed: true,
+              analysis_error: result.error?.message || undefined,
             };
             updateDiscoveryRepo(failedRepo);
             discoveryAnalysisStorage.saveAnalysis(failedRepo.id, {
               analyzed_at: failedRepo.analyzed_at,
               analysis_failed: true,
+              analysis_error: failedRepo.analysis_error,
             });
           }
         }
@@ -870,7 +876,7 @@ export const DiscoveryView: React.FC = React.memo(() => {
       setAnalysisOptimizer(null);
       setAnalysisProgress({ current: 0, total: 0 });
     }
-  }, [githubToken, aiConfigs, activeAIConfig, language, allRepos, t, updateDiscoveryRepo, setAnalysisProgress]);
+  }, [githubToken, aiConfigs, activeAIConfig, language, allRepos, t, toast, updateDiscoveryRepo, setAnalysisProgress, selectedDiscoveryChannel, discoveryPlatform]);
 
 
 

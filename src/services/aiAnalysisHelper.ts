@@ -12,6 +12,7 @@ export interface AIAnalysisResult {
   category_locked?: boolean;
   analyzed_at: string;
   analysis_failed: boolean;
+  analysis_error?: string;
 }
 
 export interface AnalyzeRepositoryOptions {
@@ -35,9 +36,17 @@ export const analyzeRepository = async (options: AnalyzeRepositoryOptions): Prom
   const [owner, name] = repository.full_name.split('/');
   
   onProgress?.('Fetching README...');
-  const readmeContent = backend.isAvailable
-    ? await backend.getRepositoryReadme(owner, name)
-    : await githubApi.getRepositoryReadme(owner, name, signal);
+  let readmeContent = '';
+  try {
+    readmeContent = backend.isAvailable
+      ? await backend.getRepositoryReadme(owner, name, signal)
+      : await githubApi.getRepositoryReadme(owner, name, signal);
+  } catch (error) {
+    if (signal?.aborted || (error as { name?: string })?.name === 'AbortError') {
+      throw error;
+    }
+    console.warn(`Failed to fetch README for ${repository.full_name}, continuing with metadata only:`, error);
+  }
 
   const categoryNames = categories
     .filter(cat => cat.id !== 'all')
@@ -61,12 +70,13 @@ export const analyzeRepository = async (options: AnalyzeRepositoryOptions): Prom
   };
 };
 
-export const createFailedAnalysisResult = (): AIAnalysisResult => ({
+export const createFailedAnalysisResult = (error?: string): AIAnalysisResult => ({
   summary: '',
   tags: [],
   platforms: [],
   analyzed_at: new Date().toISOString(),
   analysis_failed: true,
+  analysis_error: error || undefined,
 });
 
 export const getDefaultCategoryNames = (customCategories: Category[], language: string = 'zh'): string[] => {

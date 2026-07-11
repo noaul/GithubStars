@@ -1,5 +1,7 @@
 import { backend } from './backendAdapter';
 import { useAppStore } from '../store/useAppStore';
+import { mergeRepositoriesPreservingLocalMetadata } from '../utils/repositoryMerge';
+import { logger } from './logger';
 
 // Prevent sync loops: when we pull data FROM backend and update store,
 // the store subscription would trigger a push TO backend. This flag blocks that.
@@ -33,6 +35,8 @@ const _lastHash = {
   releases: '',
   ai: '',
   webdav: '',
+  embedding: '',
+  vectorSearch: '',
   settings: '',
 };
 
@@ -63,16 +67,19 @@ export async function syncFromBackend(): Promise<void> {
 
   _isSyncingFromBackendActive = true;
 
+  const startTime = Date.now();
   try {
-    const [reposResult, releasesResult, aiResult, webdavResult, settingsResult] = await Promise.allSettled([
+    const [reposResult, releasesResult, aiResult, webdavResult, embeddingResult, vectorSearchResult, settingsResult] = await Promise.allSettled([
       backend.fetchRepositories(),
       backend.fetchReleases(),
       backend.fetchAIConfigs(),
       backend.fetchWebDAVConfigs(),
+      backend.fetchEmbeddingConfigs(),
+      backend.fetchVectorSearchConfig(),
       backend.fetchSettings(),
     ]);
 
-    const changed = { repos: false, releases: false, ai: false, webdav: false, settings: false };
+    const changed = { repos: false, releases: false, ai: false, webdav: false, embedding: false, vectorSearch: false, settings: false };
 
     // Compute hashes for each slice — only mark changed if hash differs
     const hashes: Record<string, string> = {};
@@ -108,6 +115,22 @@ export async function syncFromBackend(): Promise<void> {
       }
     }
 
+    if (embeddingResult.status === 'fulfilled') {
+      const hash = quickHash(embeddingResult.value);
+      if (hash !== _lastHash.embedding) {
+        hashes.embedding = hash;
+        changed.embedding = true;
+      }
+    }
+
+    if (vectorSearchResult.status === 'fulfilled') {
+      const hash = quickHash(vectorSearchResult.value);
+      if (hash !== _lastHash.vectorSearch) {
+        hashes.vectorSearch = hash;
+        changed.vectorSearch = true;
+      }
+    }
+
     if (settingsResult.status === 'fulfilled') {
       const hash = quickHash(settingsResult.value);
       if (hash !== _lastHash.settings) {
@@ -133,41 +156,17 @@ export async function syncFromBackend(): Promise<void> {
       const backendRepos = reposResult.value.repositories;
       const localRepos = state.repositories;
       // Distinguish first-ever sync (bootstrap) from an authoritative empty backend.
+      // On bootstrap the hash is still '' — preserve local cache and push it to backend.
+      // On subsequent syncs, accept the backend state even if empty (e.g. user cleared
+      // stars from another device).
       const isBootstrapEmpty =
         backendRepos.length === 0 && localRepos.length > 0 && _lastHash.repos === '';
       if (isBootstrapEmpty) {
         _hasPendingPush = true;
       } else {
-        // Merge backend repos with local AI/user-edit fields to prevent data loss
-        const localMap = new Map(localRepos.map(r => [r.id, r]));
-        const mergedRepos = backendRepos.map((backendRepo) => {
-          const local = localMap.get(backendRepo.id);
-          if (!local) return backendRepo;
-          return {
-            ...backendRepo,
-            ai_summary: local.ai_summary ?? backendRepo.ai_summary,
-            ai_tags: local.ai_tags ?? backendRepo.ai_tags,
-            ai_platforms: local.ai_platforms ?? backendRepo.ai_platforms,
-            analyzed_at: local.analyzed_at ?? backendRepo.analyzed_at,
-            analysis_failed: local.analysis_failed ?? backendRepo.analysis_failed,
-            custom_description: local.custom_description ?? backendRepo.custom_description,
-            custom_tags: local.custom_tags ?? backendRepo.custom_tags,
-            custom_category: local.custom_category ?? backendRepo.custom_category,
-            category_locked: local.category_locked ?? backendRepo.category_locked,
-            last_edited: local.last_edited ?? backendRepo.last_edited,
-            has_fetched_releases: local.has_fetched_releases ?? backendRepo.has_fetched_releases,
-            last_release_fetch_time: local.last_release_fetch_time ?? backendRepo.last_release_fetch_time,
-            subscribed_to_releases: local.subscribed_to_releases ?? backendRepo.subscribed_to_releases,
-          };
-        });
-        // Detect unstarred repos
-        const newIds = new Set(mergedRepos.map(r => r.id));
-        const removed = localRepos.filter(r => !newIds.has(r.id));
-        if (removed.length > 0) {
-          window.dispatchEvent(new CustomEvent('gsm:repos-removed', { detail: { repos: removed } }));
-        }
-        state.setRepositories(mergedRepos);
-        _lastHash.repos = hashes.repos;
+        const merged = mergeRepositoriesPreservingLocalMetadata(backendRepos, localRepos);
+        state.setRepositories(merged);
+        _lastHash.repos = quickHash(merged);
       }
     }
     if (changed.releases && releasesResult.status === 'fulfilled') {
@@ -175,12 +174,72 @@ export async function syncFromBackend(): Promise<void> {
       _lastHash.releases = hashes.releases;
     }
     if (changed.ai && aiResult.status === 'fulfilled') {
-      state.setAIConfigs(aiResult.value);
+      // Filter out configs with decrypt_failed status — preserve local apiKey values
+      // to prevent backend decryption failures from overwriting valid local data.
+      const backendConfigs = aiResult.value;
+      const localConfigs = state.aiConfigs;
+      const mergedConfigs = backendConfigs.map(bc => {
+        if (bc.apiKeyStatus === 'decrypt_failed' || !bc.apiKey) {
+          const local = localConfigs.find(lc => lc.id === bc.id);
+          if (local && local.apiKey) {
+            logger.warn('sync.decryptFailed', `Backend decrypt_failed for AI config "${bc.name}", preserving local apiKey`);
+            return { ...bc, apiKey: local.apiKey, apiKeyStatus: 'ok' as const };
+          }
+        }
+        return bc;
+      });
+      state.setAIConfigs(mergedConfigs);
+      // Store raw backend hash so change detection compares against the same payload.
+      // Using mergedConfigs would cause a mismatch and re-trigger on every poll.
       _lastHash.ai = hashes.ai;
     }
     if (changed.webdav && webdavResult.status === 'fulfilled') {
-      state.setWebDAVConfigs(webdavResult.value);
+      // Filter out configs with decrypt_failed status — preserve local password values
+      // to prevent backend decryption failures from overwriting valid local data.
+      const backendConfigs = webdavResult.value;
+      const localConfigs = state.webdavConfigs;
+      const mergedConfigs = backendConfigs.map(bc => {
+        if (bc.passwordStatus === 'decrypt_failed' || !bc.password) {
+          const local = localConfigs.find(lc => lc.id === bc.id);
+          if (local && local.password) {
+            logger.warn('sync.decryptFailed', `Backend decrypt_failed for WebDAV config "${bc.name}", preserving local password`);
+            return { ...bc, password: local.password, passwordStatus: 'ok' as const };
+          }
+        }
+        return bc;
+      });
+      state.setWebDAVConfigs(mergedConfigs);
+      // Store raw backend hash for consistent change detection
       _lastHash.webdav = hashes.webdav;
+    }
+    if (changed.embedding && embeddingResult.status === 'fulfilled') {
+      const backendConfigs = embeddingResult.value;
+      const localConfigs = state.embeddingConfigs;
+      const mergedConfigs = backendConfigs.map(bc => {
+        if (bc.apiKeyStatus === 'decrypt_failed' || !bc.apiKey) {
+          const local = localConfigs.find(lc => lc.id === bc.id);
+          if (local && local.apiKey) {
+            logger.warn('sync.decryptFailed', `Backend decrypt_failed for embedding config "${bc.name}", preserving local apiKey`);
+            return { ...bc, apiKey: local.apiKey, apiKeyStatus: 'ok' as const };
+          }
+        }
+        return bc;
+      });
+      state.setEmbeddingConfigs(mergedConfigs);
+      _lastHash.embedding = hashes.embedding;
+    }
+    if (changed.vectorSearch && vectorSearchResult.status === 'fulfilled') {
+      const backendConfig = vectorSearchResult.value;
+      // Preserve local authToken if backend returned empty or decrypt_failed
+      const localConfig = state.vectorSearchConfig;
+      if ((backendConfig as Record<string, unknown>).authTokenStatus === 'decrypt_failed' || !backendConfig.authToken) {
+        if (localConfig.authToken) {
+          logger.warn('sync.decryptFailed', 'Backend decrypt_failed for vector search authToken, preserving local value');
+          backendConfig.authToken = localConfig.authToken;
+        }
+      }
+      state.setVectorSearchConfig(backendConfig);
+      _lastHash.vectorSearch = hashes.vectorSearch;
     }
     // Sync active selections from settings
     if (changed.settings && settingsResult.status === 'fulfilled') {
@@ -190,6 +249,9 @@ export async function syncFromBackend(): Promise<void> {
       }
       if (typeof settings.activeWebDAVConfig === 'string' || settings.activeWebDAVConfig === null) {
         state.setActiveWebDAVConfig(settings.activeWebDAVConfig as string | null);
+      }
+      if (typeof settings.activeEmbeddingConfig === 'string' || settings.activeEmbeddingConfig === null) {
+        state.setActiveEmbeddingConfig(settings.activeEmbeddingConfig as string | null);
       }
       if (Array.isArray(settings.hiddenDefaultCategoryIds)) {
         const nextHiddenIds = settings.hiddenDefaultCategoryIds.filter((id): id is string => typeof id === 'string');
@@ -214,15 +276,18 @@ export async function syncFromBackend(): Promise<void> {
       if (Array.isArray(settings.assetFilters)) {
         useAppStore.setState({ assetFilters: settings.assetFilters });
       }
+      if (settings.releaseSourceSettings && typeof settings.releaseSourceSettings === 'object') {
+        state.setReleaseSourceSettings(settings.releaseSourceSettings as typeof state.releaseSourceSettings);
+      }
       if (typeof settings.collapsedSidebarCategoryCount === 'number' && settings.collapsedSidebarCategoryCount >= 1) {
         useAppStore.setState({ collapsedSidebarCategoryCount: settings.collapsedSidebarCategoryCount });
       }
       _lastHash.settings = hashes.settings;
     }
 
-    console.log('✅ Synced from backend (data changed)');
+    logger.info('sync.pullFromBackend', 'Synced from backend (data changed)', { ...changed, durationMs: Date.now() - startTime });
   } catch (err) {
-    console.error('Failed to sync from backend:', err);
+    logger.errorFromError('sync.pullFromBackend', 'Failed to sync from backend', err, { durationMs: Date.now() - startTime });
   } finally {
     setRepositorySyncVisualState(false);
     _isSyncingFromBackend = false;
@@ -237,35 +302,38 @@ export async function syncFromBackend(): Promise<void> {
 
 async function pushCurrentStateToBackend(): Promise<void> {
   setRepositorySyncVisualState(true);
+  const pushStartTime = Date.now();
   try {
     const pushVersion = _localChangeVersion;
     const state = useAppStore.getState();
-    const updated_at = new Date().toISOString();
 
     const results = await Promise.allSettled([
       backend.syncRepositories(state.repositories),
       backend.syncReleases(state.releases),
       backend.syncAIConfigs(state.aiConfigs),
       backend.syncWebDAVConfigs(state.webdavConfigs),
+      backend.syncEmbeddingConfigs(state.embeddingConfigs),
+      backend.syncVectorSearchConfig(state.vectorSearchConfig),
       backend.syncSettings({
-        updated_at,
         activeAIConfig: state.activeAIConfig,
         activeWebDAVConfig: state.activeWebDAVConfig,
+        activeEmbeddingConfig: state.activeEmbeddingConfig,
         hiddenDefaultCategoryIds: state.hiddenDefaultCategoryIds,
         categoryOrder: state.categoryOrder,
         customCategories: state.customCategories,
         assetFilters: state.assetFilters,
+        releaseSourceSettings: state.releaseSourceSettings,
         collapsedSidebarCategoryCount: state.collapsedSidebarCategoryCount,
       }),
     ]);
-    const [reposSync, releasesSync, aiSync, webdavSync, settingsSync] = results;
+    const [reposSync, releasesSync, aiSync, webdavSync, embeddingSync, vectorSearchSync, settingsSync] = results;
 
     const failures = results.filter(r => r.status === 'rejected');
     if (failures.length > 0) {
-      console.warn(`⚠️ Synced to backend with ${failures.length} error(s):`, failures.map(f => (f as PromiseRejectedResult).reason));
+      logger.warn('sync.pushToBackend', `Synced to backend with ${failures.length} error(s)`, { failureCount: failures.length, durationMs: Date.now() - pushStartTime });
       _hasPendingLocalChanges = true;
     } else {
-      console.log('✅ Synced to backend');
+      logger.info('sync.pushToBackend', 'Synced to backend', { durationMs: Date.now() - pushStartTime });
       if (_localChangeVersion === pushVersion) {
         _hasPendingLocalChanges = false;
       } else {
@@ -279,19 +347,23 @@ async function pushCurrentStateToBackend(): Promise<void> {
     if (releasesSync.status === 'fulfilled') _lastHash.releases = quickHash(state.releases);
     if (aiSync.status === 'fulfilled') _lastHash.ai = quickHash(state.aiConfigs);
     if (webdavSync.status === 'fulfilled') _lastHash.webdav = quickHash(state.webdavConfigs);
+    if (embeddingSync.status === 'fulfilled') _lastHash.embedding = quickHash(state.embeddingConfigs);
+    if (vectorSearchSync.status === 'fulfilled') _lastHash.vectorSearch = quickHash(state.vectorSearchConfig);
     if (settingsSync.status === 'fulfilled') {
       _lastHash.settings = quickHash({
         activeAIConfig: state.activeAIConfig,
         activeWebDAVConfig: state.activeWebDAVConfig,
+        activeEmbeddingConfig: state.activeEmbeddingConfig,
         hiddenDefaultCategoryIds: state.hiddenDefaultCategoryIds,
         categoryOrder: state.categoryOrder,
         customCategories: state.customCategories,
         assetFilters: state.assetFilters,
+        releaseSourceSettings: state.releaseSourceSettings,
         collapsedSidebarCategoryCount: state.collapsedSidebarCategoryCount,
       });
     }
   } catch (err) {
-    console.error('Failed to sync to backend:', err);
+    logger.errorFromError('sync.pushToBackend', 'Failed to sync to backend', err, { durationMs: Date.now() - pushStartTime });
     _hasPendingLocalChanges = true;
   } finally {
     setRepositorySyncVisualState(false);
@@ -386,12 +458,16 @@ export function startAutoSync(): () => void {
       state.releases !== prevState.releases ||
       state.aiConfigs !== prevState.aiConfigs ||
       state.webdavConfigs !== prevState.webdavConfigs ||
+      state.embeddingConfigs !== prevState.embeddingConfigs ||
+      state.vectorSearchConfig !== prevState.vectorSearchConfig ||
       state.activeAIConfig !== prevState.activeAIConfig ||
       state.activeWebDAVConfig !== prevState.activeWebDAVConfig ||
+      state.activeEmbeddingConfig !== prevState.activeEmbeddingConfig ||
       state.hiddenDefaultCategoryIds !== prevState.hiddenDefaultCategoryIds ||
       state.categoryOrder !== prevState.categoryOrder ||
       state.customCategories !== prevState.customCategories ||
       state.assetFilters !== prevState.assetFilters ||
+      state.releaseSourceSettings !== prevState.releaseSourceSettings ||
       state.collapsedSidebarCategoryCount !== prevState.collapsedSidebarCategoryCount;
 
     if (!changed) return;
@@ -415,16 +491,17 @@ export function startAutoSync(): () => void {
     syncFromBackend();
   }, POLL_INTERVAL);
 
-  console.log('🔄 Auto-sync started (push debounce: 2s, poll: 5s)');
+  logger.info('sync.start', 'Auto-sync started (push debounce: 2s, poll: 5s)');
 
-  // #1 Security: clear local token if backend has it stored
   if (backend.isAvailable) {
-    backend.isTokenStoredOnServer().then((stored) => {
+    void backend.isTokenStoredOnServer().then((stored) => {
       if (stored && useAppStore.getState().githubToken) {
         useAppStore.getState().setGitHubToken(null);
-        console.log('🔒 Cleared local GitHub token (stored on server)');
+        logger.info('sync.security', 'Cleared local GitHub token because it is stored on the server');
       }
-    }).catch(() => {/* ignore */});
+    }).catch(() => {
+      // Token cleanup is best-effort and must not block synchronization.
+    });
   }
 
   return unsubscribe;
@@ -454,5 +531,5 @@ export function stopAutoSync(unsubscribe: () => void): void {
   _isSyncingFromBackend = false;
   _hasPendingPush = false;
   _hasPendingLocalChanges = false;
-  console.log('🔄 Auto-sync stopped');
+  logger.info('sync.stop', 'Auto-sync stopped');
 }

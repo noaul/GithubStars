@@ -1,5 +1,7 @@
 import {
   Repository,
+  Gist,
+  GistFile,
   Release,
   GitHubUser,
   DiscoveryPlatform,
@@ -7,15 +9,30 @@ import {
   SortBy,
   SortOrder,
   PaginatedDiscoveryRepositories,
+  DiscoveryRepo,
   DiscoveryChannelId,
   TopicCategory,
+  TrendingTimeRange,
   SubscriptionRepo,
   SubscriptionDev,
   GitHubSearchUserResponse,
   GitHubUserDetail,
+  GitHubOrganization,
   ForkRepo,
   WorkflowDefinition,
 } from '../types';
+import { logger } from './logger';
+import { isReadmeCandidateItem, type GitHubReadmeCandidateItem } from '../utils/readmeVariants';
+
+interface GitHubContentResponse {
+  content?: string;
+  encoding?: string;
+}
+
+interface GitHubTreeResponse {
+  tree?: GitHubReadmeCandidateItem[];
+  truncated?: boolean;
+}
 
 interface GitHubStarredItem {
   starred_at?: string;
@@ -37,6 +54,22 @@ interface GitHubSearchRepoResponse {
   total_count: number;
 }
 
+export interface GistFileInput {
+  filename: string;
+  content: string;
+}
+
+export interface GistCreateInput {
+  description: string;
+  public: boolean;
+  files: GistFileInput[];
+}
+
+export interface GistUpdateInput {
+  description?: string;
+  files?: Array<GistFileInput & { previousFilename?: string; deleted?: boolean }>;
+}
+
 export interface ReleaseFetchOptions {
   includePreRelease?: boolean;
 }
@@ -51,17 +84,44 @@ export class GitHubApiService {
   private token: string;
   private rateLimitRemaining: number | null = null;
   private rateLimitReset: number | null = null;
+  private backendUrl: string | null = null;
+  private backendAuthToken: string | null = null;
 
   constructor(token: string) {
     this.token = token;
   }
 
-  private async makeRequest<T>(endpoint: string, options: RequestInit = {}, signal?: AbortSignal): Promise<T> {
+  /**
+   * 设置后端代理地址。设置后所有请求（makeRequest / getGistFileRaw）将
+   * 通过服务器的 /api/proxy/github/* 路由转发，从而走用户配置的代理。
+   * 传 null 恢复直连模式。
+   */
+  setBackendUrl(url: string | null): void {
+    this.backendUrl = url;
+  }
+
+  setBackendAuthToken(token: string | null): void {
+    this.backendAuthToken = token;
+  }
+
+  private getBackendHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.backendAuthToken) {
+      headers.Authorization = `Bearer ${this.backendAuthToken}`;
+    }
+    return headers;
+  }
+
+  private async makeRequest<T>(endpoint: string, options: RequestInit & { operationTag?: string } = {}, signal?: AbortSignal): Promise<T> {
+    const startTime = Date.now();
+    const method = (options.method || 'GET') as string;
+    const { operationTag, ...fetchOptions } = options;
+
     // Check rate limit before making request
     if (this.rateLimitRemaining !== null && this.rateLimitRemaining < 100 && this.rateLimitReset !== null) {
       const waitMs = (this.rateLimitReset * 1000) - Date.now();
       if (waitMs > 0) {
-        console.log(`Rate limit low (${this.rateLimitRemaining}), waiting ${Math.ceil(waitMs / 1000)}s for reset...`);
+        logger.warn('githubApi', 'Rate limit low, waiting for reset', { remaining: this.rateLimitRemaining, resetTime: this.rateLimitReset });
         // Honor abort signal during rate limit wait
         await new Promise<void>((resolve, reject) => {
           const timeoutId = setTimeout(() => resolve(), waitMs + 1000);
@@ -82,41 +142,157 @@ export class GitHubApiService {
       }
     }
 
-    const response = await fetch(`${GITHUB_API_BASE}${endpoint}`, {
-      ...options,
-      signal,
-      headers: {
-        'Authorization': `Bearer ${this.token}`,
-        'Accept': 'application/vnd.github.v3+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        ...options.headers,
-      },
-    });
+    // GitHub 的 gist 等端点偶发 502/503/504（网关瞬时故障），这里对 5xx 做指数退避重试，
+    // 退避策略与 backendAdapter.fetchWithRetry 保持一致（1s/2s/4s，最多重试 3 次）。
+    const maxRetries = 3;
+    let response: Response | undefined;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        if (this.backendUrl) {
+          // 通过后端代理路由：POST {backendUrl}/proxy/github/{endpoint}?query
+          // 服务端负责加鉴权头 + 读取代理配置 + 转发，所以客户端不再传 Authorization。
+          const proxyUrl = `${this.backendUrl}/proxy/github${endpoint}`;
+          const proxyBody: Record<string, unknown> = { method };
+          const requestHeaders = fetchOptions.headers as Record<string, string> | undefined;
+          // 转发必要头（如 starred repos 需要 star+json，POST/PATCH 需要 JSON Content-Type）
+          const acceptHeader = requestHeaders?.Accept || requestHeaders?.accept;
+          const contentTypeHeader = requestHeaders?.['Content-Type'] || requestHeaders?.['content-type'];
+          const proxyHeaders: Record<string, string> = {};
+          if (acceptHeader) proxyHeaders.Accept = acceptHeader;
+          if (contentTypeHeader) proxyHeaders['Content-Type'] = contentTypeHeader;
+          if (Object.keys(proxyHeaders).length > 0) proxyBody.headers = proxyHeaders;
+          if (fetchOptions.body) proxyBody.body = fetchOptions.body;
 
-    // Parse rate limit headers
-    const remaining = response.headers.get('X-RateLimit-Remaining');
-    const reset = response.headers.get('X-RateLimit-Reset');
-    if (remaining !== null) {
-      this.rateLimitRemaining = parseInt(remaining, 10);
-    }
-    if (reset !== null) {
-      this.rateLimitReset = parseInt(reset, 10);
-    }
+          response = await fetch(proxyUrl, {
+            method: 'POST',
+            signal,
+            headers: this.getBackendHeaders(),
+            body: JSON.stringify(proxyBody),
+          });
+        } else {
+          response = await fetch(`${GITHUB_API_BASE}${endpoint}`, {
+            ...fetchOptions,
+            signal,
+            headers: {
+              'Authorization': `Bearer ${this.token}`,
+              'Accept': 'application/vnd.github.v3+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              ...fetchOptions.headers,
+            },
+          });
+        }
+      } catch (fetchError) {
+        const durationMs = Date.now() - startTime;
+        // 网络错误（连接断开、DNS 超时、socket hang-up 等）视为可重试的瞬时故障，
+        // 仅在最后一次尝试时抛出；之前的尝试会继续走指数退避重试。
+        if (attempt === maxRetries || signal?.aborted) {
+          logger.error('githubApi', 'API request network error', { method, endpoint, durationMs, attempt: attempt + 1, maxRetries: maxRetries + 1, error: fetchError instanceof Error ? fetchError.message : String(fetchError) });
+          throw fetchError;
+        }
+        logger.warn('githubApi', 'API request network error, retrying', { method, endpoint, attempt: attempt + 1, maxRetries: maxRetries + 1, durationMs, error: fetchError instanceof Error ? fetchError.message : String(fetchError) });
+        const delayMs = Math.min(1000 * Math.pow(2, attempt), 4000);
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            clearTimeout(timeoutId);
+            signal?.removeEventListener('abort', onAbort);
+            reject(new Error('Aborted'));
+          };
+          const timeoutId = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          signal?.addEventListener('abort', onAbort);
+          if (signal?.aborted) onAbort();
+        });
+        continue;
+      }
 
-    if (!response.ok) {
+      // Parse rate limit headers
+      const remaining = response.headers.get('X-RateLimit-Remaining');
+      const reset = response.headers.get('X-RateLimit-Reset');
+      if (remaining !== null) {
+        this.rateLimitRemaining = parseInt(remaining, 10);
+      }
+      if (reset !== null) {
+        this.rateLimitReset = parseInt(reset, 10);
+      }
+
+      if (response.ok) break;
+
+      const durationMs = Date.now() - startTime;
       if (response.status === 401) {
+        logger.warn('githubApi', 'API request failed: unauthorized', { method, endpoint, status: response.status, durationMs });
         throw new Error('GitHub token expired or invalid');
       }
       if (response.status === 403 && this.rateLimitRemaining === 0) {
         const resetDate = this.rateLimitReset
           ? new Date(this.rateLimitReset * 1000).toLocaleString()
           : 'unknown';
+        logger.warn('githubApi', 'API request failed: rate limit exceeded', { method, endpoint, status: response.status, durationMs });
         throw new Error(`GitHub API rate limit exceeded. Resets at ${resetDate}`);
       }
-      throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
+
+      // 5xx 视为可重试的瞬时故障；其余 4xx 直接抛出（重试无意义）。
+      const isRetryable = response.status >= 500 && response.status <= 599;
+      if (!isRetryable || attempt === maxRetries) {
+        logger.warn('githubApi', 'API request failed', { method, endpoint, status: response.status, durationMs });
+        throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
+      }
+
+      // 重试前若请求已被取消，则不再等待，直接以当前失败状态抛出。
+      if (signal?.aborted) {
+        logger.warn('githubApi', 'API request aborted before retry', { method, endpoint, status: response.status });
+        throw new Error('Aborted');
+      }
+      const delayMs = Math.min(1000 * Math.pow(2, attempt), 4000);
+      logger.warn('githubApi', 'API request failed, retrying', { method, endpoint, status: response.status, attempt: attempt + 1, maxRetries: maxRetries + 1, delayMs, durationMs });
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          clearTimeout(timeoutId);
+          signal?.removeEventListener('abort', onAbort);
+          reject(new Error('Aborted'));
+        };
+        const timeoutId = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, delayMs);
+        signal?.addEventListener('abort', onAbort);
+        if (signal?.aborted) onAbort();
+      });
     }
 
-    const data = response.status === 204 ? null : await response.json();
+    // 循环正常退出时 response 一定已赋值（最后一次成功 break 或在循环内抛出）。
+    const finalResponse = response!;
+
+    if (logger.isDebugMode()) {
+      // Capture request headers (mask auth)
+      const requestHeaders: Record<string, string> = {
+        'Authorization': 'Bearer ***',
+        'Accept': 'application/vnd.github.v3+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        ...(options.headers as Record<string, string> || {}),
+      };
+      // Capture response headers
+      const responseHeaders: Record<string, string> = {};
+      finalResponse.headers.forEach((v, k) => { responseHeaders[k] = v; });
+      // Capture response body preview (clone to avoid consuming)
+      let responseBody: string | undefined;
+      try {
+        const cloned = finalResponse.clone();
+        const text = await cloned.text();
+        if (text.length > 0) {
+          responseBody = text.length > 4000 ? text.slice(0, 4000) + '...[truncated]' : text;
+        }
+      } catch { /* body not readable */ }
+      logger.debug('githubApi', 'API request', {
+        method, endpoint, status: finalResponse.status, durationMs: Date.now() - startTime,
+        rateLimitRemaining: finalResponse.headers.get('x-ratelimit-remaining'),
+        requestHeaders, responseHeaders, responseBody,
+        ...(operationTag ? { operationTag } : {}),
+      });
+    }
+
+    const data = finalResponse.status === 204 ? null : await finalResponse.json();
 
     // 如果是starred repositories的响应，需要处理特殊格式
     if (endpoint.includes('/user/starred') && Array.isArray(data)) {
@@ -172,26 +348,374 @@ export class GitHubApiService {
     return allRepos;
   }
 
+  private mergeGistMetadata(existing: Gist | undefined, incoming: Gist, starred?: boolean): Gist {
+    // 列表 API 不返回文件内容，深度合并文件以保留已加载过的 content；
+    // starred 仅信任显式传入或接口新值，不再回退到缓存，避免取消收藏后状态陈旧。
+    const mergedFiles: Record<string, GistFile> = { ...incoming.files };
+    if (existing?.files) {
+      for (const [filename, file] of Object.entries(mergedFiles)) {
+        const existingFile = existing.files[filename];
+        if (existingFile) {
+          // 优先保留已加载过的完整内容：
+          // - incoming.content 不存在（列表 API 不返回 content）
+          // - incoming 标记为截断，而 existing 已有完整内容
+          const incomingIncomplete = file.content === undefined || (file.truncated && existingFile.content !== undefined && !existingFile.truncated);
+          if (incomingIncomplete && existingFile.content !== undefined) {
+            mergedFiles[filename] = { ...file, content: existingFile.content, truncated: false };
+          }
+        }
+      }
+    }
+
+    return {
+      ...incoming,
+      files: mergedFiles,
+      starred: starred ?? incoming.starred,
+      ai_summary: existing?.ai_summary,
+      analyzed_at: existing?.analyzed_at,
+      analysis_failed: existing?.analysis_failed,
+      analysis_error: existing?.analysis_error,
+      last_edited: existing?.last_edited,
+    };
+  }
+
+  async getGists(page = 1, perPage = 100): Promise<Gist[]> {
+    return this.makeRequest<Gist[]>(`/gists?page=${page}&per_page=${perPage}`);
+  }
+
+  async getAllGists(existingGists: Gist[] = []): Promise<Gist[]> {
+    let allGists: Gist[] = [];
+    let page = 1;
+    const perPage = 100;
+    const existingById = new Map(existingGists.map(gist => [gist.id, gist]));
+
+    while (true) {
+      const gists = await this.getGists(page, perPage);
+      if (gists.length === 0) break;
+
+      allGists = [
+        ...allGists,
+        ...gists.map(gist => this.mergeGistMetadata(existingById.get(gist.id), gist)),
+      ];
+
+      if (gists.length < perPage) break;
+      page++;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    return allGists;
+  }
+
+  async getStarredGists(page = 1, perPage = 100): Promise<Gist[]> {
+    return this.makeRequest<Gist[]>(`/gists/starred?page=${page}&per_page=${perPage}`);
+  }
+
+  async getAllStarredGists(existingGists: Gist[] = []): Promise<Gist[]> {
+    let allGists: Gist[] = [];
+    let page = 1;
+    const perPage = 100;
+    const existingById = new Map(existingGists.map(gist => [gist.id, gist]));
+
+    while (true) {
+      const gists = await this.getStarredGists(page, perPage);
+      if (gists.length === 0) break;
+
+      allGists = [
+        ...allGists,
+        ...gists.map(gist => this.mergeGistMetadata(existingById.get(gist.id), gist, true)),
+      ];
+
+      if (gists.length < perPage) break;
+      page++;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    return allGists;
+  }
+
+  async getGist(gistId: string, existing?: Gist): Promise<Gist> {
+    const gist = await this.makeRequest<Gist>(`/gists/${encodeURIComponent(gistId)}`);
+    return this.mergeGistMetadata(existing, gist, existing?.starred);
+  }
+
+  /**
+   * 获取 gist 用于 AI 分析。正常走详情 API；若详情 API 返回 5xx（如某些 gist 稳定 502），
+   * 则降级用缓存元数据 + raw_url 拉取文件内容，确保分析不中断。
+   */
+  async getGistForAnalysis(gistId: string, existing?: Gist, signal?: AbortSignal): Promise<Gist> {
+    try {
+      return await this.getGist(gistId, existing);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isServerFailure = /5\d{2}/.test(msg);
+      if (!isServerFailure || !existing) throw err;
+
+      // 降级：用 existing 的元数据，从 raw_url 逐个拉取文件内容
+      const files = { ...existing.files };
+      const entries = Object.entries(files);
+      await Promise.all(entries.map(async ([filename, file]) => {
+        if (file.content || !file.raw_url) return;
+        try {
+          const content = await this.getGistFileRaw(file.raw_url, signal);
+          files[filename] = { ...file, content, truncated: false };
+        } catch { /* 单文件失败不影响其他文件 */ }
+      }));
+      return { ...existing, files };
+    }
+  }
+
+  /**
+   * 拉取 gist 单个文件的原始内容。
+   * 用于 GitHub gist 详情 API 返回 truncated:true（文件 >1MB，content 被省略）时的回退取数。
+   * raw_url 指向 gist.githubusercontent.com，不能复用 makeRequest（它会在前面拼 GITHUB_API_BASE）。
+   * 当 backendUrl 已设置时通过服务端代理路由（走用户配置的代理），否则直连。
+   */
+  async getGistFileRaw(rawUrl: string, signal?: AbortSignal): Promise<string> {
+    if (this.backendUrl) {
+      const proxyUrl = `${this.backendUrl}/proxy/github-raw`;
+      const response = await fetch(proxyUrl, {
+        method: 'POST',
+        signal,
+        headers: this.getBackendHeaders(),
+        body: JSON.stringify({ url: rawUrl }),
+      });
+      if (!response.ok) {
+        // 尝试从 JSON 错误体提取消息
+        let detail = response.statusText;
+        try { const data = await response.json(); detail = (data as { error?: string }).error || detail; } catch { /* ignore */ }
+        throw new Error(`GitHub raw proxy error: ${response.status} ${detail}`);
+      }
+      return response.text();
+    }
+
+    const response = await fetch(rawUrl, {
+      signal,
+      headers: {
+        'Authorization': `Bearer ${this.token}`,
+        'Accept': 'application/vnd.github.v3+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
+    }
+    return response.text();
+  }
+
+  async createGist(input: GistCreateInput): Promise<Gist> {
+    const files = input.files.reduce<Record<string, { content: string }>>((acc, file) => {
+      acc[file.filename] = { content: file.content };
+      return acc;
+    }, {});
+
+    return this.makeRequest<Gist>('/gists', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        description: input.description,
+        public: input.public,
+        files,
+      }),
+    });
+  }
+
+  async updateGist(gistId: string, input: GistUpdateInput, existing?: Gist): Promise<Gist> {
+    const files = (input.files || []).reduce<Record<string, { content?: string; filename?: string } | null>>((acc, file) => {
+      if (file.deleted) {
+        acc[file.previousFilename || file.filename] = null;
+        return acc;
+      }
+
+      acc[file.previousFilename || file.filename] = {
+        content: file.content,
+        ...(file.previousFilename && file.previousFilename !== file.filename ? { filename: file.filename } : {}),
+      };
+      return acc;
+    }, {});
+
+    const payload: Record<string, unknown> = {};
+    if (input.description !== undefined) payload.description = input.description;
+    if (Object.keys(files).length > 0) payload.files = files;
+
+    const gist = await this.makeRequest<Gist>(`/gists/${encodeURIComponent(gistId)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    return this.mergeGistMetadata(existing, gist, existing?.starred);
+  }
+
+  async deleteGist(gistId: string): Promise<void> {
+    await this.makeRequest<void>(`/gists/${encodeURIComponent(gistId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async unstarGist(gistId: string): Promise<void> {
+    await this.makeRequest<void>(`/gists/${encodeURIComponent(gistId)}/star`, {
+      method: 'DELETE',
+    });
+  }
+
+  async starGist(gistId: string): Promise<void> {
+    await this.makeRequest<void>(`/gists/${encodeURIComponent(gistId)}/star`, {
+      method: 'PUT',
+    });
+  }
+
+  getGistContentPreview(gist: Gist, maxChars = 6000): string {
+    return Object.values(gist.files || {})
+      .map((file: GistFile) => {
+        const content = file.content || '';
+        return `### ${file.filename}\n${content.slice(0, maxChars)}`;
+      })
+      .join('\n\n')
+      .slice(0, maxChars);
+  }
+
+  async getWatchedRepositories(page = 1, perPage = 100, username?: string): Promise<Repository[]> {
+    const endpoint = username
+      ? `/users/${encodeURIComponent(username)}/subscriptions?page=${page}&per_page=${perPage}`
+      : `/user/subscriptions?page=${page}&per_page=${perPage}`;
+    return this.makeRequest<Repository[]>(endpoint);
+  }
+
+  async getAllWatchedRepositories(username?: string): Promise<Repository[]> {
+    let allRepos: Repository[] = [];
+    let page = 1;
+    const perPage = 100;
+
+    while (true) {
+      const repos = await this.getWatchedRepositories(page, perPage, username);
+      if (repos.length === 0) break;
+
+      allRepos = [...allRepos, ...repos];
+
+      if (repos.length < perPage) break;
+      page++;
+
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    return allRepos;
+  }
+
+  async getAllWatchedRepositoriesForCurrentUser(): Promise<Repository[]> {
+    const currentUser = await this.getCurrentUser();
+    const [privateAware, publicProfile] = await Promise.all([
+      this.getAllWatchedRepositories(),
+      this.getAllWatchedRepositories(currentUser.login),
+    ]);
+    const reposByName = new Map<string, Repository>();
+    [...privateAware, ...publicProfile].forEach(repo => {
+      reposByName.set(repo.full_name.toLowerCase(), repo);
+    });
+    return Array.from(reposByName.values());
+  }
+
+  private decodeContentResponse(response: GitHubContentResponse): string {
+    if (response.encoding === 'base64' && response.content) {
+      // 使用 TextDecoder 正确处理 UTF-8 编码，避免中文乱码
+      const binaryString = atob(response.content.replace(/\s/g, ''));
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+    return response.content || '';
+  }
+
+  private encodeContentPath(path: string): string {
+    return path.split('/').map(encodeURIComponent).join('/');
+  }
+
   async getRepositoryReadme(owner: string, repo: string, signal?: AbortSignal): Promise<string> {
     try {
-      const response = await this.makeRequest<{ content: string; encoding: string }>(
+      const response = await this.makeRequest<GitHubContentResponse>(
         `/repos/${owner}/${repo}/readme`,
         undefined,
         signal
       );
 
-      if (response.encoding === 'base64') {
-        // 使用 TextDecoder 正确处理 UTF-8 编码，避免中文乱码
-        const binaryString = atob(response.content);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
-        return new TextDecoder('utf-8').decode(bytes);
-      }
-      return response.content;
+      return this.decodeContentResponse(response);
     } catch (error) {
-      console.warn(`Failed to fetch README for ${owner}/${repo}:`, error);
+      logger.warn('githubApi', `Failed to fetch README for ${owner}/${repo}`, error);
+      return '';
+    }
+  }
+
+  async listRepositoryReadmeCandidates(owner: string, repo: string, defaultBranch?: string, signal?: AbortSignal): Promise<GitHubReadmeCandidateItem[]> {
+    const fetchRootContents = async (): Promise<GitHubReadmeCandidateItem[]> => {
+      const rootItems = await this.makeRequest<GitHubReadmeCandidateItem[]>(
+        `/repos/${owner}/${repo}/contents`,
+        undefined,
+        signal
+      );
+      return rootItems.filter(isReadmeCandidateItem);
+    };
+
+    let branch = defaultBranch;
+    if (!branch) {
+      try {
+        const repoDetails = await this.makeRequest<{ default_branch?: string }>(
+          `/repos/${owner}/${repo}`,
+          undefined,
+          signal
+        );
+        branch = repoDetails.default_branch;
+      } catch (error) {
+        logger.warn('githubApi', `Failed to fetch default branch for ${owner}/${repo}`, error);
+      }
+    }
+
+    if (!branch) {
+      try {
+        return await fetchRootContents();
+      } catch (error) {
+        logger.warn('githubApi', `Failed to list README candidates for ${owner}/${repo}`, error);
+        return [];
+      }
+    }
+
+    try {
+      const tree = await this.makeRequest<GitHubTreeResponse>(
+        `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+        undefined,
+        signal
+      );
+      const candidates = (tree.tree || []).filter(isReadmeCandidateItem);
+      if (tree.truncated) {
+        logger.warn('githubApi', `README candidate tree was truncated for ${owner}/${repo}`);
+        if (candidates.length === 0) return await fetchRootContents();
+      }
+      return candidates;
+    } catch (error) {
+      logger.warn('githubApi', `Failed to list README candidates from tree for ${owner}/${repo}`, error);
+      try {
+        return await fetchRootContents();
+      } catch (contentsError) {
+        logger.warn('githubApi', `Failed to list README candidates from root contents for ${owner}/${repo}`, contentsError);
+        return [];
+      }
+    }
+  }
+
+  async getRepositoryReadmeByPath(owner: string, repo: string, path: string, signal?: AbortSignal): Promise<string> {
+    try {
+      const response = await this.makeRequest<GitHubContentResponse>(
+        `/repos/${owner}/${repo}/contents/${this.encodeContentPath(path)}`,
+        undefined,
+        signal
+      );
+
+      return this.decodeContentResponse(response);
+    } catch (error) {
+      logger.warn('githubApi', `Failed to fetch README ${path} for ${owner}/${repo}`, error);
       return '';
     }
   }
@@ -199,7 +723,8 @@ export class GitHubApiService {
   async getRepositoryReleases(owner: string, repo: string, page = 1, perPage = 30): Promise<Release[]> {
     try {
       const releases = await this.makeRequest<Release[]>(
-        `/repos/${owner}/${repo}/releases?page=${page}&per_page=${perPage}`
+        `/repos/${owner}/${repo}/releases?page=${page}&per_page=${perPage}`,
+        { operationTag: 'release' }
       );
 
       return releases.map(release => ({
@@ -220,7 +745,7 @@ export class GitHubApiService {
         },
       }));
     } catch (error) {
-      console.warn(`Failed to fetch releases for ${owner}/${repo}:`, error);
+      logger.warn('githubApi', `Failed to fetch releases for ${owner}/${repo}`, error);
       throw error; // Re-throw to let caller handle
     }
   }
@@ -235,7 +760,8 @@ export class GitHubApiService {
 
     while (true) {
       const batch = await this.makeRequest<Release[]>(
-        `/repos/${owner}/${repo}/releases?page=${page}&per_page=30`
+        `/repos/${owner}/${repo}/releases?page=${page}&per_page=30`,
+        { operationTag: 'release' }
       );
 
       if (batch.length === 0) break;
@@ -274,6 +800,7 @@ export class GitHubApiService {
     repositories: Repository[],
     options: ReleaseFetchOptions = {}
   ): Promise<MultipleReleasesResult> {
+    const startTime = Date.now();
     const { includePreRelease = true } = options;
     const allReleases: Release[] = [];
     const failedRepos: { repoId: number; full_name: string; error: string }[] = [];
@@ -359,6 +886,8 @@ export class GitHubApiService {
       new Date(b.published_at).getTime() - new Date(a.published_at).getTime()
     );
 
+    logger.info('githubApi', 'Update releases completed', { repoCount: repositories.length, releaseCount: sortedReleases.length, durationMs: Date.now() - startTime });
+
     return { releases: sortedReleases, failedRepos };
   }
 
@@ -372,7 +901,7 @@ export class GitHubApiService {
     try {
       const endpoint = `/repos/${owner}/${repo}/releases?per_page=${perPage}`;
 
-      const releases = await this.makeRequest<Release[]>(endpoint);
+      const releases = await this.makeRequest<Release[]>(endpoint, { operationTag: 'release' });
 
       const mappedReleases = releases.map(release => ({
         id: release.id,
@@ -402,7 +931,7 @@ export class GitHubApiService {
 
       return mappedReleases;
     } catch (error) {
-      console.warn(`Failed to fetch incremental releases for ${owner}/${repo}:`, error);
+      logger.warn('githubApi', `Failed to fetch incremental releases for ${owner}/${repo}`, error);
       return [];
     }
   }
@@ -467,6 +996,7 @@ export class GitHubApiService {
   }
 
   async searchTrending(perPage = 10, timeRange: 'daily' | 'weekly' | 'monthly' = 'weekly'): Promise<SubscriptionRepo[]> {
+    const startTime = Date.now();
     // 使用 GitHubTrendingRSS API
     const rssUrl = `https://mshibanami.github.io/GitHubTrendingRSS/${timeRange}/all.xml`;
 
@@ -542,7 +1072,7 @@ export class GitHubApiService {
               forks_count: number;
               language: string | null;
               description: string | null;
-            }>(`/repos/${owner}/${repo}`);
+            }>(`/repos/${owner}/${repo}`, { operationTag: 'trending' });
             r.stargazers_count = data.stargazers_count ?? r.stargazers_count;
             r.forks_count = data.forks_count ?? r.forks_count;
             r.language = data.language;
@@ -550,16 +1080,18 @@ export class GitHubApiService {
               r.description = data.description;
             }
           } catch (e) {
-            console.warn(`Failed to fetch repo details for ${r.full_name}:`, e);
+            logger.warn('githubApi', `Failed to fetch repo details for ${r.full_name}`, e);
           }
           // 避免 GitHub API 限流
           await new Promise(resolve => setTimeout(resolve, 100));
         }));
       }
 
+      logger.info('githubApi', 'Refresh trending completed', { repoCount: repos.length, durationMs: Date.now() - startTime });
+
       return repos;
     } catch (error) {
-      console.error('Failed to fetch trending from RSS:', error);
+      logger.error('githubApi', 'Failed to fetch trending from RSS', error);
       return [];
     }
   }
@@ -585,8 +1117,8 @@ export class GitHubApiService {
       };
       try {
         userDetail = await this.makeRequest<GitHubUserDetail>(`/users/${searchUser.login}`);
-      } catch {
-        // Keep fallback profile fields from the search result.
+      } catch (error) {
+        logger.warn('githubApi', `Failed to fetch user details for ${searchUser.login}`, error);
       }
 
       let topRepo: SubscriptionRepo | null = null;
@@ -601,8 +1133,8 @@ export class GitHubApiService {
             channel: 'most-dev' as const,
           };
         }
-      } catch {
-        // Top repository is optional for the subscription card.
+      } catch (error) {
+        logger.warn('githubApi', `Failed to fetch top repo for ${searchUser.login}`, error);
       }
       devs.push({
         rank: i + 1,
@@ -666,6 +1198,7 @@ export class GitHubApiService {
     perPage: number = 20,
     timeRange: TrendingTimeRange = 'weekly'
   ): Promise<PaginatedDiscoveryRepositories> {
+    const startTime = Date.now();
     const rssUrlMap: Record<TrendingTimeRange, string> = {
       daily: 'https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml',
       weekly: 'https://mshibanami.github.io/GitHubTrendingRSS/weekly/all.xml',
@@ -757,7 +1290,7 @@ export class GitHubApiService {
               created_at: string;
               updated_at: string;
               pushed_at: string;
-            }>(`/repos/${owner}/${repo}`);
+            }>(`/repos/${owner}/${repo}`, { operationTag: 'trending' });
             r.id = data.id;
             r.stargazers_count = data.stargazers_count ?? r.stargazers_count;
             r.forks_count = data.forks_count ?? r.forks_count;
@@ -772,7 +1305,7 @@ export class GitHubApiService {
               r.description = data.description;
             }
           } catch (e) {
-            console.warn(`Failed to fetch repo details for ${r.full_name}:`, e);
+            logger.warn('githubApi', `Failed to fetch repo details for ${r.full_name}`, e);
           }
           // Avoid GitHub API rate limiting
           await new Promise(resolve => setTimeout(resolve, 80));
@@ -782,6 +1315,8 @@ export class GitHubApiService {
       // Assign rank based on position
       repos.forEach((r, idx) => { r.rank = startIndex + idx + 1; });
 
+      logger.info('githubApi', 'Refresh trending completed', { repoCount: repos.length, durationMs: Date.now() - startTime });
+
       return {
         repos,
         hasMore: endIndex < items.length,
@@ -789,7 +1324,7 @@ export class GitHubApiService {
         totalCount: items.length,
       };
     } catch (error) {
-      console.error('Failed to fetch trending from RSS:', error);
+      logger.error('githubApi', 'Failed to fetch trending from RSS', error);
       return { repos: [], hasMore: false, nextPageIndex: 1, totalCount: 0 };
     }
   }
@@ -956,27 +1491,55 @@ export class GitHubApiService {
 
 
 
-async getUserForks(): Promise<ForkRepo[]> {
+  async getUserOrganizations(): Promise<GitHubOrganization[]> {
+    try {
+      return await this.getPaginatedFromEndpoint<GitHubOrganization>('/user/orgs', 'fork');
+    } catch (error) {
+      logger.warn('githubApi', 'Failed to fetch user organizations', error);
+      throw error;
+    }
+  }
+
+  private async getPaginatedFromEndpoint<T>(endpoint: string, operationTag: string): Promise<T[]> {
+    let allItems: T[] = [];
+    let page = 1;
+    const perPage = 100;
+
+    while (true) {
+      const separator = endpoint.includes('?') ? '&' : '?';
+      const items = await this.makeRequest<T[]>(
+        `${endpoint}${separator}per_page=${perPage}&page=${page}`,
+        { operationTag }
+      );
+      allItems = [...allItems, ...items];
+      if (items.length < perPage) break;
+      page++;
+      // Rate limiting protection
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    return allItems;
+  }
+
+  private async getForksFromEndpoint(endpoint: string): Promise<ForkRepo[]> {
+    return this.getPaginatedFromEndpoint<ForkRepo>(endpoint, 'fork');
+  }
+
+  async getUserForks(): Promise<ForkRepo[]> {
     try {
       // Use /user/repos?type=forks to get only repositories the user has forked
-      let allForks: ForkRepo[] = [];
-      let page = 1;
-      const perPage = 100;
-
-      while (true) {
-        const forks = await this.makeRequest<ForkRepo[]>(
-          `/user/repos?type=forks&sort=updated&per_page=${perPage}&page=${page}`
-        );
-        allForks = [...allForks, ...forks];
-        if (forks.length < perPage) break;
-        page++;
-        // Rate limiting protection
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-
-      return allForks;
+      return await this.getForksFromEndpoint('/user/repos?type=forks&sort=updated');
     } catch (error) {
-      console.warn('Failed to fetch user forks:', error);
+      logger.warn('githubApi', 'Failed to fetch user forks', error);
+      throw error;
+    }
+  }
+
+  async getOrganizationForks(orgLogin: string): Promise<ForkRepo[]> {
+    try {
+      return await this.getForksFromEndpoint(`/orgs/${encodeURIComponent(orgLogin)}/repos?type=forks&sort=updated`);
+    } catch (error) {
+      logger.warn('githubApi', 'Failed to fetch organization forks', { orgLogin, error });
       throw error;
     }
   }
@@ -989,6 +1552,7 @@ async getUserForks(): Promise<ForkRepo[]> {
         {
           method: 'POST',
           body: JSON.stringify({ branch }),
+          operationTag: 'fork',
         }
       );
       return {
@@ -1019,7 +1583,7 @@ async getUserForks(): Promise<ForkRepo[]> {
       if (parentFullName) {
         parentOwner = parentFullName.split('/')[0];
       } else {
-        const repoData = await this.makeRequest<{ parent?: { owner: { login: string }, full_name: string, html_url: string } }>(`/repos/${owner}/${repo}`);
+        const repoData = await this.makeRequest<{ parent?: { owner: { login: string }, full_name: string, html_url: string } }>(`/repos/${owner}/${repo}`, { operationTag: 'fork' });
         if (!repoData.parent) return { needsSync: false };
         parentOwner = repoData.parent.owner.login;
         resultParentFullName = repoData.parent.full_name;
@@ -1027,7 +1591,8 @@ async getUserForks(): Promise<ForkRepo[]> {
       }
 
       const compareData = await this.makeRequest<{ behind_by: number }>(
-        `/repos/${owner}/${repo}/compare/${parentOwner}:${branch}...${owner}:${branch}`
+        `/repos/${owner}/${repo}/compare/${parentOwner}:${branch}...${owner}:${branch}`,
+        { operationTag: 'fork' }
       );
       
       return { 
@@ -1036,7 +1601,7 @@ async getUserForks(): Promise<ForkRepo[]> {
         parentHtmlUrl: resultParentHtmlUrl
       };
     } catch (error) {
-      console.warn(`Failed to check sync status for ${owner}/${repo}:`, error);
+      logger.warn('githubApi', `Failed to check sync status for ${owner}/${repo}`, error);
       return { needsSync: false };
     }
   }
@@ -1046,7 +1611,7 @@ async getUserForks(): Promise<ForkRepo[]> {
       const branches = await this.makeRequest<{ name: string }[]>(`/repos/${owner}/${repo}/branches?per_page=100`);
       return branches.map(b => b.name);
     } catch (error) {
-      console.warn(`Failed to fetch branches for ${owner}/${repo}:`, error);
+      logger.warn('githubApi', `Failed to fetch branches for ${owner}/${repo}`, error);
       return [];
     }
   }
@@ -1055,11 +1620,12 @@ async getUserForks(): Promise<ForkRepo[]> {
     try {
       // GET /repos/{owner}/{repo}/actions/workflows lists workflow files (definitions), not runs
       const data = await this.makeRequest<{ workflows: WorkflowDefinition[] }>(
-        `/repos/${owner}/${repo}/actions/workflows?per_page=100`
+        `/repos/${owner}/${repo}/actions/workflows?per_page=100`,
+        { operationTag: 'workflow' }
       );
       return data.workflows || [];
     } catch (error) {
-      console.warn(`Failed to fetch workflows for ${owner}/${repo}:`, error);
+      logger.warn('githubApi', `Failed to fetch workflows for ${owner}/${repo}`, error);
       return [];
     }
   }
@@ -1072,6 +1638,7 @@ async getUserForks(): Promise<ForkRepo[]> {
       {
         method: 'POST',
         body: JSON.stringify({ ref: branch }),
+        operationTag: 'workflow',
       }
     );
   }
@@ -1081,7 +1648,9 @@ export const createGitHubOAuthUrl = (clientId: string, redirectUri: string): str
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
-    scope: 'read:user user:email repo',
+    // `gist` scope 是读写用户 gist（含 secret/私有 gist）所必需的，
+    // 否则只能列出公共 gist，且无法创建/编辑/删除 gist。
+    scope: 'read:user user:email repo gist',
     state: Math.random().toString(36).substring(7),
   });
 

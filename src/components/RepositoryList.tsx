@@ -10,7 +10,7 @@ import { useAppStore, getAllCategories } from '../store/useAppStore';
 import { GitHubApiService } from '../services/githubApi';
 import { AIService } from '../services/aiService';
 import { AIAnalysisOptimizer, AnalysisResult } from '../services/aiAnalysisOptimizer';
-import { resolveCategoryAssignment, getAICategory, getDefaultCategory, computeCustomCategory } from '../utils/categoryUtils';
+import { resolveCategoryAssignment, getAICategory, getDefaultCategory, computeCustomCategory, matchesCategory } from '../utils/categoryUtils';
 import { forceSyncToBackend } from '../services/autoSync';
 import { useDialog } from '../hooks/useDialog';
 
@@ -75,39 +75,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
     
     const selectedCategoryObj = allCategories.find(cat => cat.id === selectedCategory);
     if (!selectedCategoryObj) return [];
-
-    return repositories.filter(repo => {
-      if (repo.custom_category !== undefined) {
-        if (repo.custom_category === '') {
-          return false;
-        }
-        return repo.custom_category === selectedCategoryObj.name;
-      }
-      
-      // 如果没有自定义分类，使用AI标签和关键词匹配
-      // 优先使用AI标签进行匹配
-      if (repo.ai_tags && repo.ai_tags.length > 0) {
-        return repo.ai_tags.some(tag => 
-          selectedCategoryObj.keywords.some(keyword => 
-            tag.toLowerCase().includes(keyword.toLowerCase()) ||
-            keyword.toLowerCase().includes(tag.toLowerCase())
-          )
-        );
-      }
-      
-      // 如果没有AI标签，使用传统方式匹配
-      const repoText = [
-        repo.name,
-        repo.description || '',
-        repo.language || '',
-        ...(repo.topics || []),
-        repo.ai_summary || ''
-      ].join(' ').toLowerCase();
-      
-      return selectedCategoryObj.keywords.some(keyword => 
-        repoText.includes(keyword.toLowerCase())
-      );
-    });
+    return repositories.filter(repo => matchesCategory(repo, selectedCategoryObj));
   }, [repositories, selectedCategory, allCategories]);
 
   // 根据当前筛选的仓库中是否有AI分析内容来动态设置默认显示模式
@@ -116,12 +84,19 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
     [filteredRepositories]
   );
   
-  // 当筛选的仓库变化时，如果没有AI分析的仓库，自动切换到原始描述
+  // 当切换分类时，如果目标分类没有AI分析的仓库，自动切换到原始描述
+  // 注意：不要在搜索/过滤过程中触发，否则会误关用户的显示偏好
+  const prevHasAnalyzedRef = useRef(hasAnalyzedRepos);
+  const prevCategoryRefForAI = useRef(selectedCategory);
   useEffect(() => {
-    if (!hasAnalyzedRepos && showAISummary) {
+    const categoryChanged = prevCategoryRefForAI.current !== selectedCategory;
+    prevCategoryRefForAI.current = selectedCategory;
+    prevHasAnalyzedRef.current = hasAnalyzedRepos;
+
+    if (categoryChanged && !hasAnalyzedRepos && showAISummary) {
       setShowAISummary(false);
     }
-  }, [hasAnalyzedRepos]);
+  }, [hasAnalyzedRepos, selectedCategory, showAISummary]);
 
   // Infinite scroll (瀑布流按需加载)
   const LOAD_BATCH = 50;
@@ -157,7 +132,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
     return { unanalyzedCount, analyzedCount, failedCount };
   }, [filteredRepositories]);
 
-  const filterResetKey = useMemo(() => JSON.stringify({
+  const filterResetKey = useMemo(() => ({
     selectedCategory,
     query: searchFilters.query,
     languages: searchFilters.languages,
@@ -268,6 +243,8 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
     };
   }, []);
 
+  const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+
   const handleAIAnalyze = async (analyzeUnanalyzedOnly: boolean = false, analyzeFailedOnly: boolean = false) => {
     if (!githubToken) {
       toast(language === 'zh' ? 'GitHub token 未找到，请重新登录。' : 'GitHub token not found. Please login again.', 'error');
@@ -373,6 +350,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
             category_locked: wasCategoryLocked,
             analyzed_at: new Date().toISOString(),
             analysis_failed: false,
+            analysis_error: undefined,
           });
           successCount++;
         } else {
@@ -380,6 +358,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
             ...result.repo,
             analyzed_at: new Date().toISOString(),
             analysis_failed: true,
+            analysis_error: result.error?.message || undefined,
           });
           failedCount++;
         }
@@ -531,6 +510,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
             updatedRepo.ai_summary = undefined;
             updatedRepo.analyzed_at = undefined;
             updatedRepo.analysis_failed = undefined;
+            updatedRepo.analysis_error = undefined;
           }
         }
 
@@ -541,6 +521,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
             updatedRepo.ai_platforms = undefined;
             updatedRepo.analyzed_at = undefined;
             updatedRepo.analysis_failed = undefined;
+            updatedRepo.analysis_error = undefined;
           }
         }
 
@@ -552,6 +533,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
             updatedRepo.ai_platforms = undefined;
             updatedRepo.analyzed_at = undefined;
             updatedRepo.analysis_failed = undefined;
+            updatedRepo.analysis_error = undefined;
           }
         }
 
@@ -728,6 +710,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
                   category_locked: shouldKeepLocked || wasCategoryLocked,
                   analyzed_at: new Date().toISOString(),
                   analysis_failed: false,
+                  analysis_error: undefined,
                 });
                 successCount++;
               } else {
@@ -735,6 +718,7 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
                   ...result.repo,
                   analyzed_at: new Date().toISOString(),
                   analysis_failed: true,
+                  analysis_error: result.error?.message || undefined,
                 });
                 failedCount++;
               }
@@ -1027,15 +1011,14 @@ export const RepositoryList: React.FC<RepositoryListProps> = ({
 
   const { unanalyzedCount, analyzedCount, failedCount } = repositoryStats;
 
-  const t = (zh: string, en: string) => language === 'zh' ? zh : en;
-
   return (
     <div className="space-y-6">
 
 
-      {/* AI Analysis Controls - 移动端优化布局 */}
+      {/* Controls Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between bg-white dark:bg-panel-dark rounded-xl border border-black/[0.06] dark:border-white/[0.04] p-3 sm:p-4 gap-3 sm:gap-0">
         <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4">
+
           {/* AI Analysis Dropdown Button */}
           <div className="relative">
             <button

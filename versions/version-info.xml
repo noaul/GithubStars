@@ -1,0 +1,477 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<versions>
+  <version>
+    <number>0.1.2</number>
+    <releaseDate>2025-08-02</releaseDate>
+    <changelog>
+      <item>The custom filter for releases can now filter out irrelevant downloaded files at the same time.</item>
+      <item>Added sorting by the time a repository is starred.</item>
+      <item>Adjusted repository search: currently, entering a keyword triggers real-time repository name matching, while clicking AI Search will retrieve AI-analyzed content, tags, etc., speeding up search. Natural language search is temporarily disabled due to unsatisfactory results.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.2-fix</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.3</number>
+    <releaseDate>2025-08-03</releaseDate>
+    <changelog>
+      <item>Add a check for updates feature</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.3</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.4</number>
+    <releaseDate>2025-08-12</releaseDate>
+    <changelog>
+      <item>Persistent sorting for repository list</item>
+      <item>Added AI detection concurrency configuration</item>
+      <item>Unified repository card tag styles</item>
+      <item>Improved AI analysis failure indicators and added a retry button for failed items</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.4</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.5</number>
+    <releaseDate>2025-09-23</releaseDate>
+    <changelog>
+      <item>fix: Fixed the issue where the analysis progress becomes 0 due to switching headers during AI analysis</item>
+      <item>Add drag and no-drag regions for desktop app</item>
+      <item>switch to infinite scroll with consistent card widths</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.5</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.6</number>
+    <releaseDate>2025-10-27</releaseDate>
+    <changelog>
+      <item>fix: Sidebar now scrolls vertically when its content exceeds the screen height, preventing hidden or inaccessible items and improving navigation on smaller screens or long lists.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.6</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.7</number>
+    <releaseDate>2025-11-16</releaseDate>
+    <changelog>
+      <item>fix: Fixed webdav backup recovery issue.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.7</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.8</number>
+    <releaseDate>2026-02-15</releaseDate>
+    <changelog>
+      <item>feat: Supports multiple AI API formats and fixes connectivity testing.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.8</downloadUrl>
+  </version>
+  <version>
+    <number>0.1.9</number>
+    <releaseDate>2026-03-03</releaseDate>
+    <changelog>
+      <item>feat: Added an optional Express + SQLite backend server, supporting cross-device automatic synchronization.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.1.9</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.0</number>
+    <releaseDate>2026-03-07</releaseDate>
+    <changelog>
+      <item>Added optional OpenAI Responses API support while preserving existing OpenAI Chat Completions compatibility.</item>
+      <item>Fixed repository update time display and sorting by prioritizing pushed_at, with fallback to updated_at.</item>
+      <item>Fixed white-screen crash when opening empty categories by correcting React Hook call order.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.0</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.1</number>
+    <releaseDate>2026-03-07</releaseDate>
+    <changelog>
+      <item>Fixed the desktop white-screen startup issue after IndexedDB migration by normalizing persisted state before first render.</item>
+      <item>Ensured seamless data migration from legacy localStorage to IndexedDB without requiring users to reset local data.</item>
+      <item>Kept rollback compatibility so users can return to older versions without losing existing data.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.1</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.2</number>
+    <releaseDate>2026-03-07</releaseDate>
+    <changelog>
+      <item>Added category lock support in repository edit panel to prevent sync from overwriting manual category choices.</item>
+      <item>Manual category changes now auto-enable lock by default, and users can still manually unlock later.</item>
+      <item>Improved edit modal defaults by preferring AI summary as editable custom description content.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.2</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.3</number>
+    <releaseDate>2026-03-08</releaseDate>
+    <changelog>
+      <item>Added repository unstar support and improved delete flow stability by handling 204 No Content responses and cleaning related release/subscription state.</item>
+      <item>Fixed desktop first-login token paste issue (Ctrl/Cmd + V) in v0.2.0-v0.2.2 builds.</item>
+      <item>Restored global search shortcuts and desktop Edit menu roles (cut/copy/paste/select all) for consistent keyboard behavior.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.3</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.4</number>
+    <releaseDate>2026-03-14</releaseDate>
+    <changelog>
+      <item>Improved sync stability, backend auth handling, and mobile layout refinements. (Thanks @HuberttFox for the contribution.)</item>
+      <item>Added a release list unsubscribe action with confirmation and immediate sync.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.4</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.5</number>
+    <releaseDate>2026-03-16</releaseDate>
+    <changelog>
+      <item>Fixed macOS App/Window menu missing in desktop build, restoring Command+Q (quit) and Command+W (close window) shortcuts.</item>
+      <item>Fixed SyntaxError in generated main.js caused by improper string escaping in the build workflow.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.5</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.6</number>
+    <releaseDate>2026-03-22</releaseDate>
+    <changelog>
+      <item>Kept already loaded repository cards visible during sync, so refreshes no longer interrupt reading flow.</item>
+      <item>Preserved scroll position after repository sync to avoid sudden jumps in long lists.</item>
+      <item>Persisted repository view context, including the selected category and current view, across refresh and reload.</item>
+      <item>Updated the app and login icon assets to use the project icon consistently.</item>
+      <item>Improved nginx proxy resilience for containerized deployments by using a more reliable backend upstream setup. Thanks to external contributor @HuberttFox for PR #60.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.6</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.7</number>
+    <releaseDate>2026-03-25</releaseDate>
+    <changelog>
+      <item>Added optional reasoning effort support for GPT-5 compatible OpenAI APIs.</item>
+      <item>Kept backward compatibility by leaving reasoning disabled unless users explicitly enable it.</item>
+      <item>Persisted the reasoning setting across frontend config state, backend config APIs, import/export, and database migration.</item>
+      <item>Improved compatibility for OpenAI Responses and reasoning-enabled requests with longer request and connection test timeouts.</item>
+      <item>Normalized legacy unsupported reasoning value minimal to low to prevent request failures with GPT-5 compatible models.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.7</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.8</number>
+    <releaseDate>2026-03-25</releaseDate>
+    <changelog>
+      <item>Added observable decryption failure handling for stored AI API keys, WebDAV passwords, and GitHub tokens.</item>
+      <item>Kept settings APIs responsive even when one stored secret cannot be decrypted, instead of failing the entire response.</item>
+      <item>Returned per-secret status metadata so the frontend can distinguish normal, empty, and decrypt-failed states.</item>
+      <item>Added clear Settings warnings telling users to re-enter and save configurations whose stored secrets can no longer be decrypted.</item>
+      <item>Improved debugging by logging decryption failures with config context on the backend.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.8</downloadUrl>
+  </version>
+  <version>
+    <number>0.2.9</number>
+    <releaseDate>2026-04-02</releaseDate>
+    <changelog>
+      <item>Improved AI summary parsing by stripping fenced JSON code blocks before extraction.</item>
+      <item>Replaced fragile greedy JSON matching with balanced-brace parsing to better handle wrapped responses.</item>
+      <item>Increased the AI analysis token budget to reduce failures caused by truncated structured output.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.2.9</downloadUrl>
+  </version>
+  <version>
+    <number>0.3.0</number>
+    <releaseDate>2026-04-10</releaseDate>
+    <changelog>
+      <item>Added hide/show for built-in categories - default categories can be hidden from sidebar and restored from Settings.</item>
+      <item>Added delete support for custom categories without affecting repository starred status.</item>
+      <item>Added drag-and-drop category assignment - drag repository cards onto sidebar categories to quickly assign.</item>
+      <item>Added category lock - manually assigned categories won't be changed by subsequent AI analysis or sync.</item>
+      <item>Added AI category matching - AI analysis now considers custom categories and assigns repositories accordingly.</item>
+      <item>Fixed Gemini connection test failures by increasing maxTokens threshold. Thanks to @Minttc for the contribution!</item>
+      <item>Fixed DeepSeek Reasoner compatibility by removing unsupported API parameters.</item>
+      <item>Fixed sidebar layout - category count badges are now properly aligned without layout shifts on hover.</item>
+      <item>Fixed backend persistence - category lock state is now properly synced to the database.</item>
+      <item>Fixed category rename - renaming a custom category now updates all assigned repositories.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.3.0</downloadUrl>
+  </version>
+  <version>
+    <number>0.4.0</number>
+    <releaseDate>2026-04-18</releaseDate>
+    <changelog>
+      <item>Tabbed Settings Interface: Settings are now organized into dedicated panels (General, AI, WebDAV, Backup, Backend, Category, Data Management) with mobile-friendly tab navigation.</item>
+      <item>Repository Multi-Select and Bulk Actions: Select multiple repositories at once with a bulk actions toolbar, bulk categorization modal, and pipelined AI-summary bulk processing.</item>
+      <item>README Modal: View repository READMEs with an improved Markdown renderer featuring safer link and image handling.</item>
+      <item>Back-to-Top Button: Quick navigation for long lists.</item>
+      <item>WebDAV Backup/Restore: Backup your data to WebDAV and restore when needed.</item>
+      <item>Backend Sync Controls: Sync your data across devices with backend integration.</item>
+      <item>AI Config Management: Configure and manage AI service settings.</item>
+      <item>Preset Asset Filters: Quick filter presets for release assets.</item>
+      <item>Category Management and Ordering: Organize categories with drag-and-drop reordering.</item>
+      <item>Settings Refactor: Settings split into focused subpanels for better organization.</item>
+      <item>New UI utilities and animations (scrollbars, touch helpers, slide/shake/bounce effects).</item>
+      <item>README decoding now preserves UTF-8 encoding.</item>
+      <item>More robust Markdown and link handling.</item>
+      <item>Special thanks to @SummerRay160 for their tremendous contributions to this release!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.4.0</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.0</number>
+    <releaseDate>2026-04-20</releaseDate>
+    <changelog>
+      <item>AI Configuration Panel: Added connection testing for AI services to validate availability before use.</item>
+      <item>Prompt Management: Enhanced prompt editing and display logic with better management experience.</item>
+      <item>Default Category Override: Modify name, icon, and keywords for default categories with reset functionality.</item>
+      <item>Category Keywords: Added keyword support for categories with keyword input during creation/editing.</item>
+      <item>Trending View: New navigation entry with four channels - Most Stars, Most Forks, Top Developers, and Trending.</item>
+      <item>Batch AI Analysis: Reuse AIAnalysisOptimizer for subscription content with pause/resume/stop controls.</item>
+      <item>Backend Proxy: New Search API proxy routes for backend mode supporting GitHub Search.</item>
+      <item>Trending Filters: Time-range (daily/weekly/monthly) and language input for trending discovery.</item>
+      <item>Improved responsive layout for better mobile and desktop adaptation.</item>
+      <item>Full Chinese and English localization for all trending channels.</item>
+      <item>Fixed merge conflicts and tag rendering issues in subscription feature.</item>
+      <item>Special thanks to @SummerRay160 (PR #84, #85) and @chan-yuu (PR #86) for their contributions!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.0</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.2</number>
+    <releaseDate>2026-04-24</releaseDate>
+    <changelog>
+      <item>Discovery View Refactor: Replaced subscription view with a new Discovery view featuring channel-based browsing, multi-filter sorting, search, pagination, and a "Load more" button. (PR #90)</item>
+      <item>Enhanced Markdown renderer with syntax highlighting, copyable code blocks, image zoom/modal, in-modal TOC, heading navigation, and adjustable font size. (PR #90)</item>
+      <item>Added in-page AI analysis controls for repository cards with star/unstar support and safer clipboard helpers. (PR #90)</item>
+      <item>Improved responsive layout with Inter font family, refined breakpoints, and lucide-react icons throughout. (PR #90)</item>
+      <item>Switched Trending data source from GitHub Search API to GitHubTrendingRSS for more reliable results, with daily/weekly/monthly time-range filter. (PR #96)</item>
+      <item>Added RSS description parsing with HTML entity decoding, and supplemented RSS data with GitHub API for missing repository fields. (PR #96)</item>
+      <item>Fixed macOS desktop white-screen crash by removing Inter/CDN stylesheet loading and hardening discovery state rehydration. (PR #95)</item>
+      <item>Removed auto-loading pagination from Discovery view and fixed null/empty description handling in RepositoryEditModal. (PR #97)</item>
+      <item>Special thanks to @SummerRay160 for their outstanding contributions to this release (PR #90, #97)!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.2</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.3</number>
+    <releaseDate>2026-04-25</releaseDate>
+    <changelog>
+      <item>Added OpenAI-compatible API option for AI analysis.</item>
+      <item>Improved README modal with better TOC navigation, smooth heading scrolling, progress bar, and back-to-top button.</item>
+      <item>Enhanced Markdown rendering with better accessibility, image zoom/pan, and refined code block styling.</item>
+      <item>Added per-channel load more discovery state and controls.</item>
+      <item>Added plain-text Markdown stripping utility and introduced Vitest test suites.</item>
+      <item>Applied a centralized design token system across all components for consistent light/dark mode surfaces, text tiers, status colors, and brand accents (blue to violet).</item>
+      <item>App now defaults to dark theme on startup with smooth color transitions when switching themes.</item>
+      <item>Unified selected states for repository filters and highlighted subscribed release state on repository cards.</item>
+      <item>Added clearer hover feedback for repository cards and replaced unstar icons with a clearer action icon.</item>
+      <item>Aligned discovery sidebar/layout, improved discovery channel icon contrast, and normalized data management icons.</item>
+      <item>Fixed discovery filter trigger and last refreshed visibility/styling.</item>
+      <item>Special thanks to @SummerRay160 for their outstanding contributions to this release!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.3</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.4</number>
+    <releaseDate>2026-04-26</releaseDate>
+    <changelog>
+      <item>Added visible purple focus ring to all form inputs in AI Configuration, WebDAV, Backend, and Category Management panels. Previously, inputs showed no visual feedback when focused — especially after dismissing an alert dialog — making fields appear unresponsive. (PR #110)</item>
+      <item>Fixed Tailwind class typo: bg-light-surfaceborder-black/[0.06] (missing space) was processed as an invalid class name, breaking background and border styles on multiple form controls. Corrected to bg-light-surface border-black/[0.06]. (PR #110)</item>
+      <item>Removed hardcoded version string from UpdateService.getCurrentVersion() and replaced it with an import from package.json, so the version number stays in sync automatically. (PR #111)</item>
+      <item>Improved sidebar scroll behavior and fixed theme persistence across sessions. (PR #105)</item>
+      <item>Special thanks to @SummerRay160 for contributing to this release!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.4</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.5</number>
+    <releaseDate>2026-04-27</releaseDate>
+    <changelog>
+      <item>Update Dialog Portal Fix: Fixed the update dialog backdrop mask being trapped inside the overflow container. The dialog now renders via React Portal at the document body level with proper z-index stacking. Added click-on-mask-to-dismiss behavior for better UX. (PR #112)</item>
+      <item>Banner Layout Improvements: Fixed banner button wrapping on narrow viewports. Removed invalid Tailwind classes and improved responsive layout with proper flex behavior. (PR #112)</item>
+      <item>Electron Focus Hijacking Fix: Replaced native alert()/confirm() dialogs with custom React components (Toast and ConfirmDialog), resolving focus trapping issues in Electron. (PR #117)</item>
+      <item>Category Lock Toggle Visibility: Improved the category lock toggle color differentiation in dark mode. Unlocked state now uses gray-600, locked state uses amber. Both states are clearly distinguishable. (PR #118)</item>
+      <item>AI Connection Test Enhancements: AI connection test now returns detailed, user-facing results including status and guidance messages. (PR #114)</item>
+      <item>AI Configuration Error Handling: AI analysis now properly blocks execution when API keys are empty or cannot be decrypted. Bulk AI config import now skips entries without usable keys and logs reasons. (PR #114)</item>
+      <item>Unified Error Messages and UI Polish: Consolidated AI configuration error messages and improved markdown image/GitHub link dark-mode styling. (PR #114)</item>
+      <item>Special thanks to @SummerRay160 for their outstanding contributions to this release!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.5</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.6</number>
+    <releaseDate>2026-05-04</releaseDate>
+    <changelog>
+      <item>Fix: Gemini channel API endpoint URL display issue — selecting Gemini type now auto-fills the official default endpoint and constructs the correct v1beta/models/{model}:generateContent path automatically. (PR #123)</item>
+      <item>Feat: UI refactor with light mode improvements — enhanced focus rings, textarea scrolling/resize behavior, mobile typography, custom scrollbars, and improved tooltip readability in light mode. Added configurable font sizes for rendered content. (PR #128, contribution by @SummerRay160)</item>
+      <item>Fix: Complete Release sync mechanism — incremental sync for existing repos, paginated fetching of up to 30 releases per repo, rate limit handling with automatic wait, pre-release toggle with persisted preference, and failure count summary after refresh. (PR #129)</item>
+      <item>Feat: Bilingual README viewer with translate/revert controls — three display modes (original/translated/bilingual), per-heading translation support, auto-translate option, retry/abort flows, and robust handling for large documents. (PR #130, contribution by @SummerRay160)</item>
+      <item>Special thanks to @SummerRay160 for their outstanding contributions to this release!</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.6</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.7</number>
+    <releaseDate>2026-05-05</releaseDate>
+    <changelog>
+      <item>New Forks View: Added a "Forks" tab in the top navigation bar between Releases and Trending for browsing and managing forked repositories. (PR #132)</item>
+      <item>Fork list sorted by upstream repository last update time (descending), with refresh button that checks for upstream updates and shows unread badge.</item>
+      <item>Per-fork cards showing language badge, source/parent info, unread pulse indicator, relative update times, and external repo link.</item>
+      <item>"Sync Upstream" button calls GitHub merge upstream API to sync Fork with upstream, with progress and localized success/error toasts.</item>
+      <item>Search, pagination, refresh with last-refresh time, and persisted view/search/preferences.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.7</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.8</number>
+    <releaseDate>2026-05-13</releaseDate>
+    <changelog>
+      <item>feat: Added data-translate attribute support to skip specific elements during AI translation. (PR #134, contribution by @SummerRay160)</item>
+      <item>fix: Fixed releases sync INSERT statement missing one placeholder, causing SqliteError on every release sync. (PR #140, contribution by @iamvicliu)</item>
+      <item>fix: Fixed better-sqlite3 RangeError when saving AI/WebDAV config objects — complex values are now properly JSON-serialized. (PR #140, contribution by @iamvicliu)</item>
+      <item>fix: Gemini thinking model support — raised maxTokens to 2048 for connection tests, extended timeout to 30s, and filtered out thinking trace parts from responses. (PR #140, contribution by @iamvicliu)</item>
+      <item>fix: Prevented starred repos from disappearing when page is refreshed within 2 seconds of sync by pushing data to backend immediately after fetching. (PR #142, contribution by @iamvicliu)</item>
+      <item>fix: Guard against empty backend response silently wiping locally-cached repos — local data is now preserved when backend returns empty. (PR #142, contribution by @iamvicliu)</item>
+      <item>fix: Disabled thinking chain for Xiaomi MiMo models to prevent reasoning content from leaking into analysis results. Fixes #127. (PR #143)</item>
+      <item>fix: Added automatic retry with exponential backoff for sync network errors (ERR_CONNECTION_RESET), increased frontend sync timeout from 30s to 120s, bumped nginx proxy timeouts to 300s with proxy_buffering off. Fixes #133. (PR #144)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.8</downloadUrl>
+  </version>
+  <version>
+    <number>0.5.9</number>
+    <releaseDate>2026-05-24</releaseDate>
+    <changelog>
+      <item>feat: Show AI analysis failure reason on hover — tooltip icon displays specific error messages when analysis fails. (PR #154)</item>
+      <item>fix: AI search not triggering and no feedback when search returns empty results. (PR #146, contribution by @hych0317)</item>
+      <item>fix: Preserve local repository metadata during backend sync — AI analysis info no longer gets overwritten. (PR #147, contribution by @hych0317)</item>
+      <item>fix: Add subscribed_to_releases to local fields list and fix hash loop write issue. (PR #148)</item>
+      <item>fix: Disable macOS code signing to prevent "app is damaged" Gatekeeper error. (PR #152)</item>
+      <item>fix: Empty CSC_LINK causes macOS CI build failure with "not a file" error. (PR #155)</item>
+      <item>ci: Upgrade GitHub Actions to Node 24-compatible versions. (PR #145)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.5.9</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.0</number>
+    <releaseDate>2026-05-29</releaseDate>
+    <changelog>
+      <item>feat: Added network proxy configuration in Settings for Electron client and backend-connected browser modes, supporting HTTP and SOCKS5 protocols with optional authentication. (PR #163)</item>
+      <item>feat: Replaced top paginator on Releases page with "Show All / Unread Only" dropdown filter and "Mark All as Read" button with backend persistence. (PR #171)</item>
+      <item>feat: Added structured logging system with automatic sensitive data sanitization and "Log Export" UI in Settings for AI-powered debugging. (PR #172)</item>
+      <item>fix: AI API error responses now include full response body details for better diagnostics. (PR #158)</item>
+      <item>fix: Sanitize README and repo description content before inserting into AI prompts to prevent JSON parse errors. (PR #159)</item>
+      <item>fix: AI config "Test Connection" button no longer fails with CORS network error for openai-compatible endpoints. (PR #161)</item>
+      <item>fix: Upgraded frontend Dockerfile from Node 18 to Node 22 for Vite compatibility. (PR #162)</item>
+      <item>fix: Fixed "AI config not found" error when testing connection or analyzing repos in backend mode. (PR #167)</item>
+      <item>fix: Hardened AI/WebDAV config sync to prevent data loss from encryption failures and empty submissions. (PR #168)</item>
+      <item>fix: Tooltips now always show on hover for repository descriptions; added tooltips to Trending page. (PR #170)</item>
+      <item>fix: Optimized default AI prompt to reduce thinking process output and enforce JSON-only responses. (PR #175)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.0</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.1</number>
+    <releaseDate>2026-05-30</releaseDate>
+    <changelog>
+      <item>feat: Added Diagnostic Logs panel in Settings with in-app log viewer and debug capture mode, supporting frontend/backend debug toggles, event type filtering, real-time updates, HTTP request details, and log management (search, filter, clear, export). (PR #176)</item>
+      <item>fix: Diagnostic Logs — AI analysis now logs detailed request/response content across OpenAI, Claude, and Gemini providers; fixed debug log event type classification with operationTag mapping; level filter pills show checkmark when selected; debug indicator click navigates to logs tab. (PR #177)</item>
+      <item>fix: Fixed Release page empty-state icon not centered due to missing className space; items in unread-only mode no longer disappear immediately after marking as read via snapshot-based filtering. (PR #178)</item>
+      <item>fix: Fixed tooltips stuck on hover with pointermove listener and debounce; fixed dual-tooltip overlap on Trends page by splitting shared hide timer into independent timers. (PR #179)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.1</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.2</number>
+    <releaseDate>2026-06-02</releaseDate>
+    <changelog>
+      <item>feat: Added aria2 remote RPC download integration in Settings > Network, with configurable RPC host/port/secret, connection testing, SSRF protection, and download routing. (PR #186)</item>
+      <item>fix: Fixed proxy toggle in Network Settings reverting after page navigation — changes now sync immediately to Zustand store, backend, and Electron process. (PR #185)</item>
+      <item>fix: Fixed AI config sync returning 422 when ENCRYPTION_KEY is a short hex string — keys are now auto-normalized to 32 bytes via SHA-256 derivation. (PR #187)</item>
+      <item>fix: Fixed AI tags disappearing after backend sync — empty arrays no longer overwrite existing AI analysis data during repository updates. (PR #187)</item>
+      <item>fix: Fixed RPC download secret being lost after app restart by persisting it in Zustand IndexedDB storage. (PR #189)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.2</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.3</number>
+    <releaseDate>2026-06-08</releaseDate>
+    <changelog>
+      <item>feat: Published pre-built backend Docker images to GHCR and updated deployment documentation for registry-based installs. (PR #190)</item>
+      <item>fix: Added multi-architecture Docker builds for linux/amd64 and linux/arm64, improving support for Apple Silicon and ARM servers. (PR #191)</item>
+      <item>fix: Added official DeepSeek and MiMo AI provider handling and prevented reasoning/thinking output from leaking into analysis results. (PR #193)</item>
+      <item>fix: Reduced repository-card AI analysis jank with narrower subscriptions, local loading state, idle persistence, and faster filtering. Thanks to external contributor @xinvxueyuan. (PR #199)</item>
+      <item>fix: Clearing the repository search input now resets stale search state before sorting or filtering. (PR #202)</item>
+      <item>fix: README preview now dismisses stale tooltips before opening modals. (PR #203)</item>
+      <item>docs: Added standardized GitHub issue templates for bug reports and feature requests. (PR #204)</item>
+      <item>feat: Added multilingual README detection and switching with backend proxy support and cached variant loading. (PR #205)</item>
+      <item>fix: Improved AI summary validation and retry handling so prompt-like summaries are no longer saved. Thanks to external contributor @Chenpeel. (PR #208)</item>
+      <item>feat: Added a secure backup/export toggle for including sensitive keys, with masked defaults and safer import behavior. (PR #209)</item>
+      <item>fix: Improved Markdown code block rendering, preserving layout and translated code tag attributes. (PR #210)</item>
+      <item>feat: Added personal and organization fork owner selection with owner-scoped refresh, counts, search, pagination, and empty states. (PR #211)</item>
+      <item>fix: Resolved AI category sync and README proxy errors, including clearer README proxy messages and restored code block line numbers. (PR #212)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.3</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.4</number>
+    <releaseDate>2026-06-11</releaseDate>
+    <changelog>
+      <item>feat: Added configurable release sources with a Release Sources modal to toggle sources (starred, watched, custom repos), view per-source counts, manage custom/watch repos with add/remove and pagination, and sync watched GitHub repos. Source settings are included in export/import backups and backend auto-sync. (PR #215)</item>
+      <item>fix: Added direct GitHub API fallback for README content when the backend proxy fails but a frontend GitHub token is available, covering both single and multilingual README scenarios. (PR #214)</item>
+      <item>fix: Resolved React hook and Fast Refresh lint warnings; cleaned Vite build warning noise by aligning bundle warning thresholds and Rolldown options; fixed TypeScript errors across store types, backup/import panels, diagnostic log rendering, and markdown code block typing. (PR #217)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.4</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.5</number>
+    <releaseDate>2026-06-18</releaseDate>
+    <changelog>
+      <item>feat: Added Gist management tab with full CRUD support, AI analysis, semantic search, and syntax-highlighted code viewer. Note: requires gist scope on your GitHub PAT. (PR #223)</item>
+      <item>feat: Added "Latest Version Only" filter on the Release Timeline page to show only the most recent release per repository. (PR #219)</item>
+      <item>fix: Data cleanup in Settings now correctly removes only orphaned read-release markers instead of clearing all read state. (PR #220)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.5</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.6</number>
+    <releaseDate>2026-06-23</releaseDate>
+    <changelog>
+      <item>fix: Gist proxy support — route Gist API requests through backend proxy, add raw content proxy for truncated files, render extensionless files as plaintext. (PR #224)</item>
+      <item>feat: Header menu customization — show/hide and reorder navigation items via drag-and-drop in Settings > Menu Management. (PR #226)</item>
+      <item>feat: Sync button relocated to Repositories page control bar with localized last-synced timestamp. (PR #226)</item>
+      <item>feat: Responsive navigation using pure CSS breakpoints, eliminating text wrapping on narrow viewports. (PR #226)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.6</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.7</number>
+    <releaseDate>2026-06-24</releaseDate>
+    <changelog>
+      <item>feat: Added Vector Semantic Search with Cloudflare Vectorize integration — search starred repositories using natural language with semantic understanding. This is an experimental feature; please evaluate carefully before upgrading.</item>
+      <item>feat: Added embedding support for 6 providers (OpenAI, OpenAI-compatible, SiliconFlow, Gemini, Cohere, Ollama) with configurable index modes (Description/README).</item>
+      <item>feat: Added auto-indexing for new repos after sync and incremental indexing support.</item>
+      <item>fix: Fixed vector search results being overwritten by filters and sort operations.</item>
+      <item>fix: Worker authentication security improvements and various audit fixes.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.7</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.8</number>
+    <releaseDate>2026-06-27</releaseDate>
+    <changelog>
+      <item>feat: Added true incremental vector indexing with vector_indexed_at tracking across the full data pipeline, unindexed repo count badge, and concurrent README fetching. (PR #230)</item>
+      <item>feat: Optimized vector search with true semantic reranking, HyDE query preprocessing, structured embedding text, keyword boosting, and configurable search parameters in Settings UI. (PR #231)</item>
+      <item>fix: Fixed JSON parsing greedy regex, variable shadowing in keyword boosting, HyDE timeout cleanup, stale closure issues, and ISO 8601 validation for vector_indexed_at. (PR #230, #231)</item>
+      <item>fix: Added EMBEDDING_FORMAT_VERSION tracking to auto-trigger full reindex when embedding text format changes. (PR #231)</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.8</downloadUrl>
+  </version>
+  <version>
+    <number>0.6.9</number>
+    <releaseDate>2026-07-08</releaseDate>
+    <changelog>
+      <item>fix: Stabilized real-time search during IME composition — results now pause during text composition (e.g., Chinese/Japanese input) and resume after completion.</item>
+      <item>fix: Resetting search to whitespace correctly restores the full repository list instead of showing stale results.</item>
+      <item>fix: Fixed incremental-index button triggering full reindex on every reload by preserving embeddingFormatVersion across store hydration.</item>
+      <item>fix: Centralized vector search config defaults and normalization for consistent persistence, preventing config drift.</item>
+      <item>fix: Added safe value clamping for vector search config thresholds to prevent corrupted values from reaching the worker.</item>
+    </changelog>
+    <downloadUrl>https://github.com/AmintaCCCP/GithubStarsManager/releases/tag/v0.6.9</downloadUrl>
+  </version>
+</versions>

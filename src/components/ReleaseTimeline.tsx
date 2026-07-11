@@ -1,29 +1,45 @@
-import React, { useState, useMemo, useCallback, useEffect } from 'react';
-import { Package, Bell, Search, X, RefreshCw, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, LayoutGrid, CalendarDays, ChevronDown } from 'lucide-react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import { Package, Bell, Search, X, RefreshCw, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, LayoutGrid, CalendarDays, ChevronDown, CheckCircle, Filter, Settings } from 'lucide-react';
 import { Release } from '../types';
 import { useAppStore } from '../store/useAppStore';
 import { GitHubApiService } from '../services/githubApi';
 import { forceSyncToBackend } from '../services/autoSync';
+import { backend } from '../services/backendAdapter';
 import { formatDistanceToNow } from 'date-fns';
 import { AssetFilterManager } from './AssetFilterManager';
 import { PRESET_FILTERS } from '../constants/presetFilters';
 import ReleaseCard from './ReleaseCard';
+import { ReleaseSourceSettingsModal } from './ReleaseSourceSettingsModal';
 import { useDialog } from '../hooks/useDialog';
+import {
+  STARRED_RELEASE_SOURCE_ID,
+  WATCH_CUSTOM_RELEASE_SOURCE_ID,
+  CUSTOM_RELEASE_SOURCE_ID,
+  getReleaseSourceLabel,
+  getSourcesForReleaseRepository,
+  normalizeRepoKey,
+  releaseBelongsToResolvedSources,
+  resolveReleaseSources,
+} from '../utils/releaseSources';
 
 export const ReleaseTimeline: React.FC = () => {
   const {
     releases,
     repositories,
     releaseSubscriptions,
+    releaseSourceSettings,
     readReleases,
     githubToken,
     language,
     assetFilters,
     addReleases,
     markReleaseAsRead,
+    markAllReleasesAsRead,
     batchUnsubscribeReleases,
-    removeReleasesByRepoId,
+    removeReleasesByRepoFullName,
     updateRepository,
+    removeReleaseSourceRepository,
+    updateReleaseSourceRepository,
     // Release Timeline View State from global store
     releaseViewMode,
     releaseSelectedFilters,
@@ -38,6 +54,10 @@ export const ReleaseTimeline: React.FC = () => {
     setReleaseIsRefreshing,
     includePreRelease,
     setIncludePreRelease,
+    releaseShowMode,
+    setReleaseShowMode,
+    releaseLatestMode,
+    setReleaseLatestMode,
   } = useAppStore();
 
   const { toast, confirm } = useDialog();
@@ -51,12 +71,23 @@ export const ReleaseTimeline: React.FC = () => {
   const [fullContentReleases, setFullContentReleases] = useState<Set<number>>(new Set());
   // 视图切换下拉菜单状态（本地UI状态）
   const [isViewDropdownOpen, setIsViewDropdownOpen] = useState(false);
+  const [isShowModeDropdownOpen, setIsShowModeDropdownOpen] = useState(false);
+  const [isLatestModeDropdownOpen, setIsLatestModeDropdownOpen] = useState(false);
+  const [isReleaseSourceSettingsOpen, setIsReleaseSourceSettingsOpen] = useState(false);
+  const [isMarkingAllRead, setIsMarkingAllRead] = useState(false);
 
   // 使用全局状态的别名，保持代码一致性
   const viewMode = releaseViewMode;
   const selectedFilters = releaseSelectedFilters;
   const searchQuery = releaseSearchQuery;
   const expandedRepositories = releaseExpandedRepositories;
+
+  const resolvedReleaseSources = useMemo(() => resolveReleaseSources({
+    repositories,
+    releaseSubscriptions,
+    releaseSourceSettings,
+  }), [repositories, releaseSubscriptions, releaseSourceSettings]);
+  const activeReleaseRepoCount = resolvedReleaseSources.repositories.length;
 
   // Format file size helper function
   const formatFileSize = (bytes: number): string => {
@@ -183,11 +214,29 @@ export const ReleaseTimeline: React.FC = () => {
 
   const subscribedReleases = useMemo(() =>
     releases.filter(release =>
-      releaseSubscriptions.has(release.repository.id) &&
+      releaseBelongsToResolvedSources(release, resolvedReleaseSources) &&
       (includePreRelease || !release.prerelease)
     ),
-    [releases, releaseSubscriptions, includePreRelease]
+    [releases, resolvedReleaseSources, includePreRelease]
   );
+
+  // 未读模式下，快照当前未读 release ID，避免标记已读后立即消失
+  // 不依赖 readReleases，避免标记已读时重建快照导致列表项立即消失
+  const unreadSnapshotRef = useRef<Set<number>>(new Set());
+  const [snapshotVersion, setSnapshotVersion] = useState(0);
+  useEffect(() => {
+    const state = useAppStore.getState();
+    const ids = new Set<number>();
+    releases.forEach(r => {
+      if (releaseBelongsToResolvedSources(r, resolvedReleaseSources) &&
+          (includePreRelease || !r.prerelease) &&
+          !state.readReleases.has(r.id)) {
+        ids.add(r.id);
+      }
+    });
+    unreadSnapshotRef.current = ids;
+    setSnapshotVersion(v => v + 1);
+  }, [releases, resolvedReleaseSources, includePreRelease, releaseShowMode, releaseLatestMode]);
 
   // 预计算每个 release 的下载链接和过滤后的链接
   const releasesWithLinks = useMemo(() => {
@@ -205,7 +254,7 @@ export const ReleaseTimeline: React.FC = () => {
     });
   }, [subscribedReleases, getDownloadLinks, selectedFilters, matchesActiveFilters]);
 
-  const filteredReleases = useMemo(() => {
+  const preUnreadFilteredReleases = useMemo(() => {
     let filtered = releasesWithLinks;
 
     // 搜索过滤
@@ -235,6 +284,35 @@ export const ReleaseTimeline: React.FC = () => {
         displayLinks: selectedFilters.length > 0 ? filteredLinks : allLinks
       }));
   }, [releasesWithLinks, searchQuery, selectedFilters]);
+
+  // 仅最新模式过滤：每个仓库只保留最新的 release
+  const latestModeReleases = useMemo(() => {
+    if (releaseLatestMode !== 'latest') return preUnreadFilteredReleases;
+
+    const repoMap = new Map<number, typeof preUnreadFilteredReleases[0]>();
+    for (const item of preUnreadFilteredReleases) {
+      const repoId = item.release.repository.id;
+      const existing = repoMap.get(repoId);
+      if (!existing || item.release.published_at > existing.release.published_at) {
+        repoMap.set(repoId, item);
+      }
+    }
+    return Array.from(repoMap.values());
+  }, [preUnreadFilteredReleases, releaseLatestMode]);
+
+  // 未读模式过滤（使用快照，标记已读后不会立即消失，刷新页面后才更新）
+  const filteredReleases = useMemo(() => {
+    if (releaseShowMode === 'unread') {
+      return latestModeReleases.filter(({ release }) => unreadSnapshotRef.current.has(release.id));
+    }
+    return latestModeReleases;
+    // snapshotVersion 触发快照更新后重算；readReleases 不在此处以避免标记已读立即消失
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestModeReleases, releaseShowMode, snapshotVersion]);
+
+  const unreadCount = useMemo(() => {
+    return subscribedReleases.filter(r => !readReleases.has(r.id)).length;
+  }, [subscribedReleases, readReleases]);
 
   // 按仓库分组的 Release 数据
   const repositoryGroups = useMemo(() => {
@@ -303,18 +381,24 @@ export const ReleaseTimeline: React.FC = () => {
       return;
     }
 
+    const state = useAppStore.getState();
+    const resolvedSources = resolveReleaseSources(state);
+    const subscribedRepos = resolvedSources.repositories;
+
+    if (resolvedSources.enabledSourceIds.length === 0) {
+      toast(language === 'zh' ? '没有启用的 Release 来源。' : 'No release sources enabled.', 'error');
+      return;
+    }
+
+    if (subscribedRepos.length === 0) {
+      toast(language === 'zh' ? '所选来源中没有可检查的仓库。' : 'No repositories to check in the selected sources.', 'error');
+      return;
+    }
+
     setReleaseIsRefreshing(true);
     try {
       const githubApi = new GitHubApiService(githubToken);
-      // Only fetch releases for repos that are subscribed to releases
-      const subscribedRepos = repositories.filter(repo => releaseSubscriptions.has(repo.id));
 
-      if (subscribedRepos.length === 0) {
-        toast(language === 'zh' ? '没有订阅的仓库。' : 'No subscribed repositories.', 'error');
-        return;
-      }
-
-      // Use the new getMultipleRepositoryReleases with options
       const { releases: newReleases, failedRepos } = await githubApi.getMultipleRepositoryReleases(
         subscribedRepos,
         { includePreRelease }
@@ -323,15 +407,33 @@ export const ReleaseTimeline: React.FC = () => {
       // Update repository sync metadata only for repos that succeeded
       const now = new Date().toISOString();
       const failedRepoIds = new Set(failedRepos.map(repo => repo.repoId));
-      for (const repo of subscribedRepos) {
+      for (const entry of resolvedSources.entries) {
+        const repo = entry.repository;
         if (failedRepoIds.has(repo.id)) {
           continue;
         }
-        updateRepository({
-          ...repo,
-          has_fetched_releases: true,
-          last_release_fetch_time: now,
-        });
+        if (entry.sources.includes(STARRED_RELEASE_SOURCE_ID)) {
+          const starredRepo = state.repositories.find(item => normalizeRepoKey(item.full_name) === normalizeRepoKey(repo.full_name));
+          if (starredRepo) {
+            updateRepository({
+              ...starredRepo,
+              has_fetched_releases: true,
+              last_release_fetch_time: now,
+            });
+          }
+        }
+        if (entry.sources.includes(WATCH_CUSTOM_RELEASE_SOURCE_ID)) {
+          updateReleaseSourceRepository(WATCH_CUSTOM_RELEASE_SOURCE_ID, repo.full_name, {
+            has_fetched_releases: true,
+            last_release_fetch_time: now,
+          });
+        }
+        if (entry.sources.includes(CUSTOM_RELEASE_SOURCE_ID)) {
+          updateReleaseSourceRepository(CUSTOM_RELEASE_SOURCE_ID, repo.full_name, {
+            has_fetched_releases: true,
+            last_release_fetch_time: now,
+          });
+        }
       }
 
       // Filter out existing releases and add new ones
@@ -366,6 +468,31 @@ export const ReleaseTimeline: React.FC = () => {
       toast(errorMessage, 'error');
     } finally {
       setReleaseIsRefreshing(false);
+    }
+  };
+
+  const handleShowModeChange = (mode: 'all' | 'unread') => {
+    setReleaseShowMode(mode);
+    setCurrentPage(1);
+    setIsShowModeDropdownOpen(false);
+  };
+
+  const handleLatestModeChange = (mode: 'all' | 'latest') => {
+    setReleaseLatestMode(mode);
+    setCurrentPage(1);
+    setIsLatestModeDropdownOpen(false);
+  };
+
+  const handleMarkAllRead = async () => {
+    setIsMarkingAllRead(true);
+    try {
+      markAllReleasesAsRead();
+      await backend.markAllReleasesAsRead();
+      toast(t('已全部标记为已读', 'All marked as read'), 'success');
+    } catch {
+      toast(t('标记全部已读失败', 'Failed to mark all as read'), 'error');
+    } finally {
+      setIsMarkingAllRead(false);
     }
   };
 
@@ -473,15 +600,42 @@ export const ReleaseTimeline: React.FC = () => {
   }, [paginatedReleases, paginatedRepositoryGroups, getTruncatedBody]);
 
   const handleUnsubscribeRelease = async (repoId: number) => {
-    const repo = repositories.find((item) => item.id === repoId);
-    if (!repo) {
+    const release = releases.find(item => item.repository.id === repoId);
+    const releaseRepo = release?.repository;
+    if (!releaseRepo) {
       toast(t('仓库信息不完整，无法取消订阅。', 'Repository information missing. Cannot unsubscribe.'), 'error');
       return;
     }
 
-    const confirmMessage = language === 'zh'
-      ? `确定取消订阅 "${repo.full_name}" 的 Release 吗？`
-      : `Unsubscribe from releases for "${repo.full_name}"?`;
+    const stateBeforeConfirm = useAppStore.getState();
+    const repoKey = normalizeRepoKey(releaseRepo.full_name);
+    const starredRepo = stateBeforeConfirm.repositories.find(item => normalizeRepoKey(item.full_name) === repoKey);
+    const sourcesToRemove = getSourcesForReleaseRepository(stateBeforeConfirm, releaseRepo);
+    const isOrphanRelease = sourcesToRemove.length === 0;
+    const sourceLabels = sourcesToRemove.map(sourceId => getReleaseSourceLabel(sourceId, language));
+
+    let confirmMessage: string;
+    if (isOrphanRelease) {
+      confirmMessage = language === 'zh'
+        ? `"${releaseRepo.full_name}" 当前不在任何 Release 来源中。确认后仅移除本地已缓存的 Release 记录。`
+        : `"${releaseRepo.full_name}" is not in any release source. Confirming will only remove locally cached releases.`;
+    } else if (sourcesToRemove.length > 1) {
+      confirmMessage = language === 'zh'
+        ? `"${releaseRepo.full_name}" 同时来自多个 Release 来源：${sourceLabels.join('、')}。确认后将从这些来源中一并取消订阅。`
+        : `"${releaseRepo.full_name}" comes from multiple release sources: ${sourceLabels.join(', ')}. Confirming will unsubscribe it from all of these sources.`;
+    } else if (sourcesToRemove[0] === WATCH_CUSTOM_RELEASE_SOURCE_ID) {
+      confirmMessage = language === 'zh'
+        ? `确定取消订阅 "${releaseRepo.full_name}" 吗？确认后将一并取消 Watch 仓库来源。`
+        : `Unsubscribe from "${releaseRepo.full_name}"? This will also remove it from Watch repositories.`;
+    } else if (sourcesToRemove[0] === CUSTOM_RELEASE_SOURCE_ID) {
+      confirmMessage = language === 'zh'
+        ? `确定取消订阅 "${releaseRepo.full_name}" 吗？确认后将从自定义仓库列表中移除。`
+        : `Unsubscribe from "${releaseRepo.full_name}"? This will remove it from the custom repository list.`;
+    } else {
+      confirmMessage = language === 'zh'
+        ? `确定取消订阅 "${releaseRepo.full_name}" 的 Release 吗？`
+        : `Unsubscribe from releases for "${releaseRepo.full_name}"?`;
+    }
 
     const confirmed = await confirm(
       t('取消订阅确认', 'Unsubscribe Confirmation'),
@@ -492,25 +646,39 @@ export const ReleaseTimeline: React.FC = () => {
       return;
     }
 
-    const removedReleases = releases.filter(r => r.repository.id === repoId);
-    const removedReadIds = new Set(removedReleases.map(r => r.id));
+    const rollbackState = {
+      repositories: stateBeforeConfirm.repositories,
+      searchResults: stateBeforeConfirm.searchResults,
+      releaseSubscriptions: new Set(stateBeforeConfirm.releaseSubscriptions),
+      releaseSourceSettings: stateBeforeConfirm.releaseSourceSettings,
+      releases: stateBeforeConfirm.releases,
+      readReleases: new Set(stateBeforeConfirm.readReleases),
+      releaseExpandedRepositories: new Set(stateBeforeConfirm.releaseExpandedRepositories),
+    };
 
-    const updatedRepo = { ...repo, subscribed_to_releases: false };
-    updateRepository(updatedRepo);
-    batchUnsubscribeReleases([repo.id]);
-    removeReleasesByRepoId(repo.id);
+    if (sourcesToRemove.includes(STARRED_RELEASE_SOURCE_ID) && starredRepo) {
+      updateRepository({ ...starredRepo, subscribed_to_releases: false });
+      batchUnsubscribeReleases([starredRepo.id]);
+    }
+    if (sourcesToRemove.includes(WATCH_CUSTOM_RELEASE_SOURCE_ID)) {
+      removeReleaseSourceRepository(WATCH_CUSTOM_RELEASE_SOURCE_ID, releaseRepo.full_name);
+    }
+    if (sourcesToRemove.includes(CUSTOM_RELEASE_SOURCE_ID)) {
+      removeReleaseSourceRepository(CUSTOM_RELEASE_SOURCE_ID, releaseRepo.full_name);
+    }
+
+    const stateAfterRemoval = useAppStore.getState();
+    const stillActive = resolveReleaseSources(stateAfterRemoval).entries
+      .some(entry => normalizeRepoKey(entry.repository.full_name) === repoKey);
+    if (!stillActive) {
+      removeReleasesByRepoFullName(releaseRepo.full_name);
+    }
 
     try {
       await forceSyncToBackend();
     } catch (error) {
       console.error('Failed to unsubscribe release:', error);
-      updateRepository({ ...repo, subscribed_to_releases: true });
-      const state = useAppStore.getState();
-      useAppStore.setState({
-        releaseSubscriptions: new Set([...state.releaseSubscriptions, repo.id]),
-        releases: [...state.releases, ...removedReleases],
-        readReleases: new Set([...state.readReleases, ...removedReadIds]),
-      });
+      useAppStore.setState(rollbackState);
       toast(t('取消订阅失败，请检查后端连接。', 'Failed to unsubscribe. Please check backend connection.'), 'error');
       return;
     }
@@ -519,9 +687,10 @@ export const ReleaseTimeline: React.FC = () => {
   };
 
   if (subscribedReleases.length === 0) {
-    const subscribedRepoCount = releaseSubscriptions.size;
-    
+    const subscribedRepoCount = activeReleaseRepoCount;
+
     return (
+      <>
       <div className="text-center py-12">
                <Package className="w-16 h-16 text-gray-500 dark:text-quaternary mx-auto mb-4" />
          <h3 className="text-lg font-medium text-gray-900 dark:text-text-primary mb-2">
@@ -555,15 +724,25 @@ export const ReleaseTimeline: React.FC = () => {
                </span>
              </label>
 
-             {/* Refresh button */}
-             <button
-               onClick={handleRefresh}
-               disabled={releaseIsRefreshing}
-               className="flex items-center space-x-2 px-6 py-3 bg-brand-indigo text-white rounded-lg hover:bg-brand-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-             >
-               <RefreshCw className={`w-5 h-5 ${releaseIsRefreshing ? 'animate-spin' : ''}`} />
-               <span>{releaseIsRefreshing ? t('刷新中...', 'Refreshing...') : t('刷新Release', 'Refresh Releases')}</span>
-             </button>
+             <div className="flex flex-wrap items-center justify-center gap-2">
+               {/* Refresh button */}
+               <button
+                 onClick={handleRefresh}
+                 disabled={releaseIsRefreshing}
+                 className="flex items-center space-x-2 px-6 py-3 bg-brand-indigo text-white rounded-lg hover:bg-brand-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+               >
+                 <RefreshCw className={`w-5 h-5 ${releaseIsRefreshing ? 'animate-spin' : ''}`} />
+                 <span>{releaseIsRefreshing ? t('刷新中...', 'Refreshing...') : t('刷新Release', 'Refresh Releases')}</span>
+               </button>
+               <button
+                 onClick={() => setIsReleaseSourceSettingsOpen(true)}
+                 className="flex items-center space-x-2 px-4 py-3 bg-light-surface text-gray-700 dark:bg-white/[0.04] dark:text-text-secondary rounded-lg hover:bg-gray-200 dark:hover:bg-white/[0.08] transition-colors"
+                 title={t('Release 来源设置', 'Release Source Settings')}
+               >
+                 <Settings className="w-5 h-5" />
+                 <span>{t('来源设置', 'Sources')}</span>
+               </button>
+             </div>
             {lastRefreshTime && (
               <p className="text-sm text-gray-500 dark:text-text-tertiary">
                 {t('上次刷新:', 'Last refresh:')} {formatDistanceToNow(new Date(lastRefreshTime), { addSuffix: true })}
@@ -595,11 +774,29 @@ export const ReleaseTimeline: React.FC = () => {
                     <span>{t('点击仓库卡片上的铃铛图标', 'Click the bell icon on any repository card')}</span>
                   </div>
                 </div>
+                <div className="mt-4 rounded-lg bg-white/60 dark:bg-panel-dark/60 p-3 text-sm text-gray-700 dark:text-text-secondary">
+                  <p className="mb-3">
+                    {t('也可以通过 Watch 仓库同步或自定义仓库列表作为 Release 来源。', 'You can also use Watch repository sync or a custom repository list as release sources.')}
+                  </p>
+                  <button
+                    onClick={() => setIsReleaseSourceSettingsOpen(true)}
+                    className="inline-flex items-center space-x-2 rounded-lg bg-brand-indigo px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-hover"
+                    title={t('Release 来源设置', 'Release Source Settings')}
+                  >
+                    <Settings className="w-4 h-4" />
+                    <span>{t('配置 Release 来源', 'Configure Release Sources')}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         )}
       </div>
+      <ReleaseSourceSettingsModal
+        isOpen={isReleaseSourceSettingsOpen}
+        onClose={() => setIsReleaseSourceSettingsOpen(false)}
+      />
+      </>
     );
   }
 
@@ -613,7 +810,7 @@ export const ReleaseTimeline: React.FC = () => {
               {t('Release时间线', 'Release Timeline')}
             </h2>
             <p className="text-gray-700 dark:text-text-tertiary">
-              {t(`来自您的 ${releaseSubscriptions.size} 个订阅仓库的最新Release`, `Latest releases from your ${releaseSubscriptions.size} subscribed repositories`)}
+              {t(`来自您的 ${activeReleaseRepoCount} 个订阅仓库的最新Release`, `Latest releases from your ${activeReleaseRepoCount} subscribed repositories`)}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -650,6 +847,14 @@ export const ReleaseTimeline: React.FC = () => {
             >
               <RefreshCw className={`w-4 h-4 ${releaseIsRefreshing ? 'animate-spin' : ''}`} />
               <span>{releaseIsRefreshing ? t('刷新中...', 'Refreshing...') : t('刷新', 'Refresh')}</span>
+            </button>
+            <button
+              onClick={() => setIsReleaseSourceSettingsOpen(true)}
+              className="flex items-center space-x-2 px-3 py-2 bg-light-surface dark:bg-white/[0.04] rounded-lg hover:bg-gray-200 dark:hover:bg-white/10 transition-all"
+              title={t('Release 来源设置', 'Release Source Settings')}
+            >
+              <Settings className="w-4 h-4 text-gray-700 dark:text-text-tertiary" />
+              <span className="text-sm font-medium text-gray-900 dark:text-text-secondary">{t('来源', 'Sources')}</span>
             </button>
           </div>
         </div>
@@ -695,7 +900,11 @@ export const ReleaseTimeline: React.FC = () => {
             {/* View Mode Toggle Dropdown */}
             <div className="relative">
               <button
-                onClick={() => setIsViewDropdownOpen(!isViewDropdownOpen)}
+                onClick={() => {
+                  setIsViewDropdownOpen(!isViewDropdownOpen);
+                  setIsShowModeDropdownOpen(false);
+                  setIsLatestModeDropdownOpen(false);
+                }}
                 className="flex items-center space-x-2 px-3 py-2 bg-light-surface dark:bg-white/[0.04] rounded-lg hover:bg-gray-200 dark:hover:bg-white/10 transition-all"
                 title={viewMode === 'timeline' ? t('按日期排序视图', 'Timeline View') : t('仓库分类视图', 'Repository View')}
               >
@@ -757,29 +966,151 @@ export const ReleaseTimeline: React.FC = () => {
           </div>
         </div>
 
-        {/* Results Info and Pagination Controls */}
+        {/* Results Info and Controls */}
         <div className="flex flex-col gap-2 mb-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-2 sm:gap-4">
             <span className="text-sm text-gray-700 dark:text-text-tertiary">
               {viewMode === 'timeline'
-                ? t(
-                    `显示 ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, filteredReleases.length)} 共 ${filteredReleases.length} 个Release`,
-                    `Showing ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, filteredReleases.length)} of ${filteredReleases.length} releases`
-                  )
-                : t(
-                    `显示 ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, repositoryGroups.length)} 共 ${repositoryGroups.length} 个仓库`,
-                    `Showing ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, repositoryGroups.length)} of ${repositoryGroups.length} repositories`
-                  )
+                ? releaseShowMode === 'unread'
+                  ? t(
+                      `显示 ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, filteredReleases.length)} 共 ${filteredReleases.length} 个未读 (总计 ${preUnreadFilteredReleases.length})`,
+                      `Showing ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, filteredReleases.length)} of ${filteredReleases.length} unread (total: ${preUnreadFilteredReleases.length})`
+                    )
+                  : t(
+                      `显示 ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, filteredReleases.length)} 共 ${filteredReleases.length} 个Release`,
+                      `Showing ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, filteredReleases.length)} of ${filteredReleases.length} releases`
+                    )
+                : releaseShowMode === 'unread'
+                  ? t(
+                      `显示 ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, repositoryGroups.length)} 共 ${repositoryGroups.length} 个未读仓库 (总计 ${preUnreadFilteredReleases.length})`,
+                      `Showing ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, repositoryGroups.length)} of ${repositoryGroups.length} unread repos (total: ${preUnreadFilteredReleases.length})`
+                    )
+                  : t(
+                      `显示 ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, repositoryGroups.length)} 共 ${repositoryGroups.length} 个仓库`,
+                      `Showing ${startIndex + 1}-${Math.min(startIndex + itemsPerPage, repositoryGroups.length)} of ${repositoryGroups.length} repositories`
+                    )
               }
             </span>
+            {releaseShowMode === 'all' && unreadCount > 0 && (
+              <span className="text-sm text-brand-violet dark:text-brand-violet">
+                ({unreadCount} {t('未读', 'unread')})
+              </span>
+            )}
             {(searchQuery || selectedFilters.length > 0) && (
               <span className="text-sm text-brand-violet dark:text-brand-violet">
                 ({t('已筛选', 'filtered')})
               </span>
             )}
+            {releaseLatestMode === 'latest' && (
+              <span className="text-sm text-brand-violet dark:text-brand-violet">
+                ({t('仅最新', 'latest only')})
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Show Mode Dropdown */}
+            <div className="relative">
+              <button
+                onClick={() => {
+                  setIsShowModeDropdownOpen(!isShowModeDropdownOpen);
+                  setIsViewDropdownOpen(false);
+                  setIsLatestModeDropdownOpen(false);
+                }}
+                className="flex items-center space-x-2 px-3 py-2 bg-light-surface dark:bg-white/[0.04] rounded-lg hover:bg-gray-200 dark:hover:bg-white/10 transition-all"
+                title={releaseShowMode === 'all' ? t('显示全部', 'Show All') : t('仅显示未读', 'Show Unread Only')}
+              >
+                <Filter className="w-4 h-4 text-gray-700 dark:text-text-tertiary" />
+                <span className="text-sm font-medium text-gray-900 dark:text-text-secondary">
+                  {releaseShowMode === 'all' ? t('全部', 'All') : t('仅未读', 'Unread')}
+                </span>
+                <ChevronDown className={`w-4 h-4 text-gray-500 dark:text-text-tertiary transition-transform ${isShowModeDropdownOpen ? 'rotate-180' : ''}`} />
+              </button>
+
+              {isShowModeDropdownOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setIsShowModeDropdownOpen(false)} />
+                  <div className="absolute left-0 mt-2 w-48 bg-white dark:bg-panel-dark rounded-lg shadow-lg border border-black/[0.06] dark:border-white/[0.04] z-50 py-1">
+                    <button
+                      onClick={() => handleShowModeChange('all')}
+                      className={`w-full flex items-center space-x-3 px-4 py-2.5 text-left hover:bg-light-surface dark:hover:bg-white/10 transition-colors ${
+                        releaseShowMode === 'all' ? 'bg-gray-100 dark:bg-white/[0.08] text-gray-900 dark:text-text-primary font-medium' : 'text-gray-700 dark:text-text-secondary'
+                      }`}
+                    >
+                      <Filter className={`w-4 h-4 ${releaseShowMode === 'all' ? 'text-gray-900 dark:text-text-primary' : 'text-gray-500 dark:text-text-tertiary'}`} />
+                      <div>
+                        <div className="text-sm font-medium">{t('显示全部', 'Show All')}</div>
+                        <div className="text-xs text-gray-500 dark:text-text-tertiary">{t('显示所有Release', 'Show all releases')}</div>
+                      </div>
+                    </button>
+                    <button
+                      onClick={() => handleShowModeChange('unread')}
+                      className={`w-full flex items-center space-x-3 px-4 py-2.5 text-left hover:bg-light-surface dark:hover:bg-white/10 transition-colors ${
+                        releaseShowMode === 'unread' ? 'bg-gray-100 dark:bg-white/[0.08] text-gray-900 dark:text-text-primary font-medium' : 'text-gray-700 dark:text-text-secondary'
+                      }`}
+                    >
+                      <Filter className={`w-4 h-4 ${releaseShowMode === 'unread' ? 'text-gray-900 dark:text-text-primary' : 'text-gray-500 dark:text-text-tertiary'}`} />
+                      <div>
+                        <div className="text-sm font-medium">{t('仅显示未读', 'Unread Only')}</div>
+                        <div className="text-xs text-gray-500 dark:text-text-tertiary">{t('只显示未读的Release', 'Only show unread releases')}</div>
+                      </div>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Latest Mode Dropdown */}
+            <div className="relative">
+              <button
+                onClick={() => {
+                  setIsLatestModeDropdownOpen(!isLatestModeDropdownOpen);
+                  setIsViewDropdownOpen(false);
+                  setIsShowModeDropdownOpen(false);
+                }}
+                className="flex items-center space-x-2 px-3 py-2 bg-light-surface dark:bg-white/[0.04] rounded-lg hover:bg-gray-200 dark:hover:bg-white/10 transition-all"
+                title={releaseLatestMode === 'all' ? t('显示全部', 'Show All') : t('仅显示最新', 'Latest Only')}
+              >
+                <Package className="w-4 h-4 text-gray-700 dark:text-text-tertiary" />
+                <span className="text-sm font-medium text-gray-900 dark:text-text-secondary">
+                  {releaseLatestMode === 'all' ? t('全部版本', 'All Versions') : t('仅最新', 'Latest')}
+                </span>
+                <ChevronDown className={`w-4 h-4 text-gray-500 dark:text-text-tertiary transition-transform ${isLatestModeDropdownOpen ? 'rotate-180' : ''}`} />
+              </button>
+
+              {isLatestModeDropdownOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setIsLatestModeDropdownOpen(false)} />
+                  <div className="absolute left-0 mt-2 w-48 bg-white dark:bg-panel-dark rounded-lg shadow-lg border border-black/[0.06] dark:border-white/[0.04] z-50 py-1">
+                    <button
+                      onClick={() => handleLatestModeChange('all')}
+                      className={`w-full flex items-center space-x-3 px-4 py-2.5 text-left hover:bg-light-surface dark:hover:bg-white/10 transition-colors ${
+                        releaseLatestMode === 'all' ? 'bg-gray-100 dark:bg-white/[0.08] text-gray-900 dark:text-text-primary font-medium' : 'text-gray-700 dark:text-text-secondary'
+                      }`}
+                    >
+                      <Package className={`w-4 h-4 ${releaseLatestMode === 'all' ? 'text-gray-900 dark:text-text-primary' : 'text-gray-500 dark:text-text-tertiary'}`} />
+                      <div>
+                        <div className="text-sm font-medium">{t('显示全部版本', 'Show All Versions')}</div>
+                        <div className="text-xs text-gray-500 dark:text-text-tertiary">{t('显示所有Release记录', 'Show all release records')}</div>
+                      </div>
+                    </button>
+                    <button
+                      onClick={() => handleLatestModeChange('latest')}
+                      className={`w-full flex items-center space-x-3 px-4 py-2.5 text-left hover:bg-light-surface dark:hover:bg-white/10 transition-colors ${
+                        releaseLatestMode === 'latest' ? 'bg-gray-100 dark:bg-white/[0.08] text-gray-900 dark:text-text-primary font-medium' : 'text-gray-700 dark:text-text-secondary'
+                      }`}
+                    >
+                      <Package className={`w-4 h-4 ${releaseLatestMode === 'latest' ? 'text-gray-900 dark:text-text-primary' : 'text-gray-500 dark:text-text-tertiary'}`} />
+                      <div>
+                        <div className="text-sm font-medium">{t('仅显示最新版本', 'Latest Version Only')}</div>
+                        <div className="text-xs text-gray-500 dark:text-text-tertiary">{t('每个仓库仅显示最新Release', 'Show only the latest release per repo')}</div>
+                      </div>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
             {/* Items per page selector */}
             <div className="flex items-center space-x-2">
               <span className="text-sm text-gray-700 dark:text-text-tertiary">{t('每页:', 'Per page:')}</span>
@@ -798,57 +1129,16 @@ export const ReleaseTimeline: React.FC = () => {
               </select>
             </div>
 
-            {/* Pagination */}
-            {totalPages > 1 && (
-              <div className="flex items-center space-x-1 overflow-x-auto pb-1">
-                <button
-                  onClick={() => handlePageChange(1)}
-                  disabled={clampedPage === 1}
-                  className="p-2 rounded-lg bg-light-surface text-gray-700 dark:bg-white/[0.04] dark:text-text-tertiary hover:bg-gray-200 dark:hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <ChevronsLeft className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => handlePageChange(clampedPage - 1)}
-                  disabled={clampedPage === 1}
-                  className="p-2 rounded-lg bg-light-surface text-gray-700 dark:bg-white/[0.04] dark:text-text-tertiary hover:bg-gray-200 dark:hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                
-                {getPageNumbers().map((page, index) => (
-                  <button
-                    key={index}
-                    onClick={() => typeof page === 'number' ? handlePageChange(page) : undefined}
-                    disabled={typeof page !== 'number'}
-                    className={`px-3 py-2 rounded-lg text-sm ${
-                      page === clampedPage
-                        ? 'bg-brand-indigo text-white'
-                        : typeof page === 'number'
-                        ? 'bg-light-surface text-gray-700 dark:bg-white/[0.04] dark:text-text-tertiary hover:bg-gray-200 dark:hover:bg-white/10'
-                        : 'text-gray-400 cursor-default'
-                    }`}
-                  >
-                    {page}
-                  </button>
-                ))}
-                
-                <button
-                  onClick={() => handlePageChange(clampedPage + 1)}
-                  disabled={clampedPage === totalPages}
-                  className="p-2 rounded-lg bg-light-surface text-gray-700 dark:bg-white/[0.04] dark:text-text-tertiary hover:bg-gray-200 dark:hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => handlePageChange(totalPages)}
-                  disabled={clampedPage === totalPages}
-                  className="p-2 rounded-lg bg-light-surface text-gray-700 dark:bg-white/[0.04] dark:text-text-tertiary hover:bg-gray-200 dark:hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <ChevronsRight className="w-4 h-4" />
-                </button>
-              </div>
-            )}
+            {/* Mark All Read button */}
+            <button
+              onClick={handleMarkAllRead}
+              disabled={isMarkingAllRead || unreadCount === 0}
+              className="flex items-center space-x-2 px-3 py-2 bg-light-surface dark:bg-white/[0.04] rounded-lg hover:bg-gray-200 dark:hover:bg-white/10 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              title={t('全部标记为已读', 'Mark all as read')}
+            >
+              {isMarkingAllRead ? <RefreshCw className="w-4 h-4 animate-spin" /> : <CheckCircle className="w-4 h-4" />}
+              <span className="text-sm font-medium text-gray-900 dark:text-text-secondary">{t('全部已读', 'Mark All Read')}</span>
+            </button>
           </div>
         </div>
       </div>
@@ -857,16 +1147,28 @@ export const ReleaseTimeline: React.FC = () => {
        <div className="space-y-2">
          {paginatedReleases.length === 0 ? (
            <div className="text-center py-12 bg-light-bg dark:bg-panel-dark/50 rounded-xl border-2 border-dashed border-black/[0.06]-alt dark:border-white/[0.04]">
-            <Package className="w-12 h-12 text-gray-400 dark:text-text-secondarymx-auto mb-3" />
+            <Package className="w-12 h-12 text-gray-400 dark:text-text-secondary mx-auto mb-3" />
             <h3 className="text-lg font-medium text-gray-900 dark:text-text-secondary mb-1">
-              {t('无符合条件的结果', 'No matching results')}
+              {releaseShowMode === 'unread'
+                ? t('没有未读的 Release', 'No unread releases')
+                : t('无符合条件的结果', 'No matching results')}
             </h3>
             <p className="text-sm text-gray-500 dark:text-text-tertiary">
-              {selectedFilters.length > 0
-                ? t('当前过滤器没有匹配到任何资产，请尝试其他过滤条件', 'No assets match the current filters. Try different filter criteria.')
-                : t('没有找到匹配的 Release', 'No matching releases found.')}
+              {releaseShowMode === 'unread'
+                ? t('所有 Release 都已标记为已读', 'All releases have been marked as read')
+                : selectedFilters.length > 0
+                  ? t('当前过滤器没有匹配到任何资产，请尝试其他过滤条件', 'No assets match the current filters. Try different filter criteria.')
+                  : t('没有找到匹配的 Release', 'No matching releases found.')}
             </p>
-            {selectedFilters.length > 0 && (
+            {releaseShowMode === 'unread' && (
+              <button
+                onClick={() => handleShowModeChange('all')}
+                className="mt-4 px-4 py-2 bg-brand-indigo text-white rounded-lg hover:bg-brand-hover transition-colors text-sm"
+              >
+                {t('查看全部', 'Show All')}
+              </button>
+            )}
+            {selectedFilters.length > 0 && releaseShowMode !== 'unread' && (
               <button
                 onClick={handleClearFilters}
                 className="mt-4 px-4 py-2 bg-brand-indigo text-white rounded-lg hover:bg-brand-hover transition-colors text-sm"
@@ -1053,6 +1355,10 @@ export const ReleaseTimeline: React.FC = () => {
           </div>
         </div>
       )}
+      <ReleaseSourceSettingsModal
+        isOpen={isReleaseSourceSettingsOpen}
+        onClose={() => setIsReleaseSourceSettingsOpen(false)}
+      />
     </div>
   );
 };

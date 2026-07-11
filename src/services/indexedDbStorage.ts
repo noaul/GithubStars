@@ -4,9 +4,9 @@ export const DB_NAME = 'github-stars-manager-db';
 const STORE_NAME = 'app_state';
 const DB_VERSION = 1;
 
-export const canUseIndexedDB = () => typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+const canUseIndexedDB = () => typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
 
-const withTimeout = async <T>(promise: Promise<T>, timeoutMs = 3000): Promise<T> => {
+const withTimeout = async <T>(promise: Promise<T>, timeoutMs = 2000): Promise<T> => {
   return await Promise.race([
     promise,
     new Promise<T>((_, reject) => setTimeout(() => reject(new Error('IndexedDB timeout')), timeoutMs)),
@@ -21,22 +21,13 @@ const safeLocalStorageGet = (key: string): string | null => {
   }
 };
 
-// localStorage quota is ~5MB. Data beyond this is silently truncated in some browsers.
-const LOCAL_STORAGE_SIZE_LIMIT = 4.5 * 1024 * 1024; // 4.5MB safe threshold
-
-export const safeLocalStorageSet = (key: string, value: string): void => {
-  if (value.length > LOCAL_STORAGE_SIZE_LIMIT) {
-    // Data too large for localStorage — skip to prevent silent truncation.
-    // IndexedDB is the authoritative store; remove stale truncated localStorage copy.
-    try {
-      window.localStorage.removeItem(key);
-    } catch { /* ignore */ }
-    return;
-  }
+const safeLocalStorageSet = (key: string, value: string): boolean => {
   try {
     window.localStorage.setItem(key, value);
+    return true;
   } catch {
-    // Quota/security errors are expected in some environments; ignore.
+    // Quota/security errors are expected in some environments; report failure to caller.
+    return false;
   }
 };
 
@@ -81,7 +72,7 @@ const idbGet = async (key: string): Promise<string | null> => {
   });
 };
 
-export const idbSet = async (key: string, value: string): Promise<void> => {
+const idbSet = async (key: string, value: string): Promise<void> => {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
@@ -116,39 +107,34 @@ const idbDelete = async (key: string): Promise<void> => {
 };
 
 /**
- * IndexedDB-backed Zustand persist storage.
- *
- * IndexedDB is the authoritative store (no size limit, survives tab close).
- * localStorage is a secondary backup for environments without IndexedDB.
- *
- * Read:  IndexedDB first → localStorage fallback
- * Write: IndexedDB first → localStorage backup (skipped if data > 4.5MB)
+ * IndexedDB-backed Zustand persist storage with seamless migration:
+ * - First read from IndexedDB
+ * - If empty, migrate an existing localStorage snapshot to IndexedDB and then remove it
+ * - Normal writes go to IndexedDB and clear any legacy localStorage snapshot.
+ * - localStorage is only kept as the current snapshot when IndexedDB is unavailable or a write fails.
+ *   This avoids stale fallback rollbacks while preserving persistence in constrained environments.
  */
 export const indexedDBStorage: StateStorage = {
   getItem: async (name: string): Promise<string | null> => {
     if (typeof window === 'undefined') return null;
 
+    // Hard fallback for environments without IndexedDB
     if (!canUseIndexedDB()) {
       return safeLocalStorageGet(name);
     }
 
     try {
       const idbValue = await withTimeout(idbGet(name));
+      if (idbValue !== null) return idbValue;
 
-      if (idbValue !== null) {
-        safeLocalStorageSet(name, idbValue);
-        return idbValue;
+      // Migration path: restore existing localStorage snapshot into IndexedDB
+      const legacyValue = safeLocalStorageGet(name);
+      if (legacyValue !== null) {
+        await withTimeout(idbSet(name, legacyValue));
+        safeLocalStorageRemove(name);
+        console.info('[storage] migrated state from localStorage to IndexedDB');
       }
-
-      // IndexedDB is empty — try localStorage (first-time migration or IDB was cleared)
-      const lsValue = safeLocalStorageGet(name);
-      if (lsValue !== null) {
-        // Migrate localStorage data to IndexedDB
-        await withTimeout(idbSet(name, lsValue));
-        return lsValue;
-      }
-
-      return null;
+      return legacyValue;
     } catch (error) {
       console.warn('[storage] IndexedDB get failed, fallback to localStorage:', error);
       return safeLocalStorageGet(name);
@@ -158,17 +144,20 @@ export const indexedDBStorage: StateStorage = {
   setItem: async (name: string, value: string): Promise<void> => {
     if (typeof window === 'undefined') return;
 
-    // Write to IndexedDB first (authoritative, no size limit).
+    // Primary path: IndexedDB first (large data friendly)
     if (canUseIndexedDB()) {
       try {
         await withTimeout(idbSet(name, value));
+        safeLocalStorageRemove(name);
+        return;
       } catch (error) {
-        console.warn('[storage] IndexedDB set failed:', error);
+        console.warn('[storage] IndexedDB set failed, fallback to localStorage:', error);
       }
     }
 
-    // Write to localStorage as backup (skipped if data > 4.5MB to prevent truncation).
-    safeLocalStorageSet(name, value);
+    if (!safeLocalStorageSet(name, value)) {
+      throw new Error('[storage] localStorage fallback write failed');
+    }
   },
 
   removeItem: async (name: string): Promise<void> => {

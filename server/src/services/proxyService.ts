@@ -1,9 +1,24 @@
+import axios, { AxiosRequestConfig } from 'axios';
+import { logger } from './logger.js';
+import { redactUrl } from './logSanitizer.js';
+
+export interface ProxyConfig {
+  enabled: boolean;
+  type: 'http' | 'socks5';
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+}
+
 export interface ProxyRequestOptions {
   url: string;
   method: string;
   headers?: Record<string, string>;
   body?: string | object;
   timeout?: number;
+  proxyConfig?: ProxyConfig | null;
+  preserveRawResponse?: boolean;
 }
 
 export interface ProxyResponse {
@@ -12,22 +27,10 @@ export interface ProxyResponse {
   data: unknown;
 }
 
-function redactUrl(rawUrl: string): string {
-  try {
-    const url = new URL(rawUrl);
-    for (const key of ['key', 'api_key', 'apikey', 'token', 'access_token', 'secret', 'client_secret', 'password', 'auth']) {
-      if (url.searchParams.has(key)) url.searchParams.set(key, '***');
-    }
-    return url.toString();
-  } catch {
-    return rawUrl;
-  }
-}
-
 const BLOCKED_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0', '169.254.169.254']);
 const PRIVATE_IP_PATTERNS = [/^10\./, /^172\.(1[6-9]|2\d|3[01])\./, /^192\.168\./];
 
-function validateUrl(rawUrl: string): void {
+export function validateUrl(rawUrl: string): void {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Blocked proxy request: unsupported protocol '${parsed.protocol}'`);
@@ -57,60 +60,114 @@ function validateUrl(rawUrl: string): void {
 }
 
 export async function proxyRequest(options: ProxyRequestOptions): Promise<ProxyResponse> {
-  const { url, method, headers = {}, body, timeout = 30000 } = options;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
+  const { url, method, headers = {}, body, timeout = 30000, proxyConfig, preserveRawResponse = false } = options;
 
   try {
     validateUrl(url);
-    console.log(`[Proxy] ${method} ${redactUrl(url)}`);
+    logger.info('proxy.request', `${method} ${redactUrl(url)}`);
 
-    const fetchOptions: RequestInit = {
-      method,
+    const axiosConfig: AxiosRequestConfig = {
+      url,
+      method: method.toLowerCase() as AxiosRequestConfig['method'],
       headers,
-      signal: controller.signal,
+      timeout,
+      validateStatus: () => true, // 不抛出 HTTP 错误状态码
     };
+    if (preserveRawResponse) {
+      axiosConfig.responseType = 'text';
+      axiosConfig.transformResponse = [(data) => data];
+    }
 
     if (body && method !== 'GET' && method !== 'HEAD') {
-      fetchOptions.body = typeof body === 'string' ? body : JSON.stringify(body);
+      axiosConfig.data = body;
       const hasContentType = Object.keys(headers).some(
         k => k.toLowerCase() === 'content-type'
       );
-      if (!hasContentType) {
-        (fetchOptions.headers as Record<string, string>)['Content-Type'] = 'application/json';
+      if (!hasContentType && typeof body === 'object') {
+        axiosConfig.headers = { ...axiosConfig.headers, 'Content-Type': 'application/json' };
       }
     }
 
-    const response = await fetch(url, fetchOptions);
-
-    console.log(`[Proxy] ${method} ${redactUrl(url)} -> ${response.status}`);
-
-    const responseHeaders: Record<string, string> = {};
-    response.headers.forEach((value, key) => {
-      responseHeaders[key] = value;
-    });
-
-    let data: unknown;
-    const contentType = response.headers.get('content-type') || '';
-    const text = await response.text();
-    if (contentType.includes('application/json') && text.length > 0) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = text;
+    // 配置代理
+    if (proxyConfig?.enabled && proxyConfig.host && proxyConfig.port) {
+      if (proxyConfig.type === 'socks5') {
+        // SOCKS5: axios 不原生支持，使用 socks-proxy-agent
+        const { SocksProxyAgent } = await import('socks-proxy-agent');
+        const socksUrl = `socks5://${proxyConfig.host}:${proxyConfig.port}`;
+        const agent = new SocksProxyAgent(socksUrl);
+        axiosConfig.httpAgent = agent;
+        axiosConfig.httpsAgent = agent;
+        axiosConfig.proxy = false; // 禁用 axios 内置代理，使用自定义 agent
+      } else {
+        // HTTP/HTTPS 代理
+        axiosConfig.proxy = {
+          protocol: 'http',
+          host: proxyConfig.host,
+          port: proxyConfig.port,
+        };
+        if (proxyConfig.username && proxyConfig.password) {
+          axiosConfig.proxy.auth = {
+            username: proxyConfig.username,
+            password: proxyConfig.password,
+          };
+        }
       }
     } else {
-      data = text;
+      // 显式禁用代理，防止 axios 回退到环境变量 HTTP_PROXY/HTTPS_PROXY
+      axiosConfig.proxy = false;
+    }
+
+    const response = await axios(axiosConfig);
+
+    logger.info('proxy.response', `${method} ${redactUrl(url)} -> ${response.status}`);
+
+    const responseHeaders: Record<string, string> = {};
+    if (response.headers) {
+      for (const [key, value] of Object.entries(response.headers)) {
+        responseHeaders[key] = String(value);
+      }
+    }
+
+    let data: unknown;
+    if (preserveRawResponse) {
+      data = typeof response.data === 'string' ? response.data : String(response.data ?? '');
+    } else {
+      const contentType = String(response.headers['content-type'] || '');
+      if (contentType.includes('application/json') && typeof response.data === 'object') {
+        data = response.data;
+      } else if (typeof response.data === 'string') {
+        try {
+          data = JSON.parse(response.data);
+        } catch {
+          data = response.data;
+        }
+      } else {
+        data = response.data;
+      }
     }
 
     return { status: response.status, headers: responseHeaders, data };
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
-      return { status: 504, headers: {}, data: { error: 'Gateway Timeout', code: 'GATEWAY_TIMEOUT' } };
+    if (axios.isAxiosError(error)) {
+      if (error.code === 'ECONNABORTED' || error.message.includes('timeout')) {
+        return { status: 504, headers: {}, data: { error: 'Gateway Timeout', code: 'GATEWAY_TIMEOUT' } };
+      }
+      if (error.code === 'ECONNREFUSED') {
+        return { status: 502, headers: {}, data: { error: 'Proxy connection refused', code: 'PROXY_CONNECTION_REFUSED', details: error.message } };
+      }
+      if (error.code === 'ETIMEDOUT') {
+        return { status: 504, headers: {}, data: { error: 'Proxy connection timeout', code: 'PROXY_TIMEOUT', details: error.message } };
+      }
+      if (error.response) {
+        // 请求已发出，服务器返回了错误状态码
+        return {
+          status: error.response.status,
+          headers: {},
+          data: error.response.data || { error: 'Upstream error' }
+        };
+      }
     }
-    console.error(`[Proxy] Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    logger.errorFromError('proxy.error', 'Proxy request failed', error);
     return { status: 502, headers: {}, data: { error: 'Bad Gateway', code: 'BAD_GATEWAY', details: error instanceof Error ? error.message : 'Unknown error' } };
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
