@@ -245,4 +245,33 @@ describe('proxyRequest', () => {
 
     expect(mockAxios.mock.calls[0][0].proxy).toBe(false);
   });
+
+  it('should forward private-IP URLs when allowPrivate is set', async () => {
+    mockAxios.mockResolvedValueOnce(axiosResponse(200, { ok: true }, {
+      'content-type': 'application/json',
+    }));
+
+    const result = await proxyRequest({
+      url: 'http://192.168.1.10:11434/v1/chat/completions',
+      method: 'POST',
+      headers: { Authorization: 'Bearer local' },
+      body: { model: 'llama', messages: [] },
+      allowPrivate: true,
+    });
+
+    expect(result.status).toBe(200);
+    expect(mockAxios.mock.calls[0][0].url).toBe(
+      'http://192.168.1.10:11434/v1/chat/completions'
+    );
+  });
+
+  it('should reject private-IP URLs in strict mode without calling Axios', async () => {
+    const result = await proxyRequest({
+      url: 'http://192.168.1.10:11434/v1/chat/completions',
+      method: 'POST',
+    });
+
+    expect(result.status).toBe(502);
+    expect(mockAxios).not.toHaveBeenCalled();
+  });
 });
