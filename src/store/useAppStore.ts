@@ -1253,7 +1253,23 @@ export const useAppStore = create<AppState & AppActions>()(
         restoredRepositories.forEach((repo) => {
           void saveRepositoryAnalysisSnapshot(repo);
         });
-        set({ repositories: restoredRepositories, searchResults: restoredRepositories });
+        set((state) => {
+          const restoredById = new Map(restoredRepositories.map((repo) => [repo.id, repo]));
+          const similarView = state.similarView
+            ? {
+                ...state.similarView,
+                similarResults: state.similarView.similarResults
+                  .map((repo) => restoredById.get(repo.id))
+                  .filter((repo): repo is Repository => repo !== undefined),
+              }
+            : state.similarView;
+
+          return {
+            repositories: restoredRepositories,
+            searchResults: restoredRepositories,
+            similarView,
+          };
+        });
       },
       updateRepository: (repo) => {
         void saveRepositoryAnalysisSnapshot(repo);

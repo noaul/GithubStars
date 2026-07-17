@@ -310,6 +310,29 @@ describe('useAppStore repository performance guards', () => {
     });
   });
 
+  it('refreshes similar-view repositories without losing persisted AI metadata', () => {
+    const repo = createRepository(1);
+    useAppStore.setState({ repositories: [repo], searchResults: [repo], similarView: null });
+    useAppStore.getState().enterSimilarView([repo], repo);
+    useAppStore.getState().updateRepository({
+      ...repo,
+      ai_summary: 'Persisted analysis',
+      ai_tags: ['typescript'],
+      analyzed_at: '2026-07-17T08:00:00.000Z',
+    });
+
+    useAppStore.getState().setRepositories([
+      createRepository(1, { stargazers_count: 99 }),
+    ]);
+
+    expect(useAppStore.getState().similarView?.similarResults[0]).toMatchObject({
+      stargazers_count: 99,
+      ai_summary: 'Persisted analysis',
+      ai_tags: ['typescript'],
+      analyzed_at: '2026-07-17T08:00:00.000Z',
+    });
+  });
+
   it('does not notify subscribers when analyzing state is unchanged', () => {
     useAppStore.setState({ analyzingRepositoryIds: new Set([1]) });
 
